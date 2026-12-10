@@ -37,7 +37,7 @@ def _get_desktop() -> Path:
     return Path.home() / "Desktop"
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  REMOVED IN MARK LVI: the generated-code path
+#  REMOVED IN EVARIS: the generated-code path
 # ─────────────────────────────────────────────────────────────────────────────
 # This file used to carry three functions the rest of the project has no
 # equivalent of: `_ask_gemini_for_desktop_action` asked Gemini to write Python
@@ -69,7 +69,7 @@ def _get_desktop() -> Path:
 #     generated code never was.
 #
 #     An action this file does not recognise is now a failure that names the
-#     ones it does — the shape computer_settings has used since Mark LII —
+#     ones it does — the shape computer_settings has used in EVARIS —
 #     rather than a prompt asking a model to invent something.
 
 
@@ -143,7 +143,7 @@ def _keep_dir() -> Path:
         if xdg and Path(xdg).is_dir():
             pictures = Path(xdg)
     base = pictures if pictures.is_dir() else _get_base_dir() / "config"
-    keep = base / "Jarvis Wallpapers"
+    keep = base / "EVARIS Wallpapers"
     keep.mkdir(parents=True, exist_ok=True)
     return keep
 
@@ -482,7 +482,7 @@ def set_wallpaper_from_url(url: str) -> str:
                               url=address)
     try:
         request = urllib.request.Request(
-            address, headers={"User-Agent": "Mozilla/5.0 (compatible; JARVIS)",
+            address, headers={"User-Agent": "Mozilla/5.0 (compatible; EVARIS)",
                               "Accept": "image/*,*/*"})
         with urllib.request.urlopen(request, timeout=25) as response:
             content_type = response.headers.get("Content-Type", "")

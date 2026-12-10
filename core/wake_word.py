@@ -1,5 +1,5 @@
 """
-Local wake-word detection for JARVIS ("Hey Jarvis").
+Local wake-word detection for EVARIS (uses pretrained openwakeword model).
 
 Design goals:
   • ZERO cost when the feature is off — openwakeword is imported ONLY inside
@@ -147,7 +147,7 @@ class WakeWordDetector:
         self._ready = True
         self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
         self._thread.start()
-        self._logger("Wake word: listening for 'Hey Jarvis'.")
+        self._logger("Wake word: listening.")
         return True
 
     def stop(self) -> None:

@@ -1,8 +1,8 @@
 """
-Drop-in JARVIS plugin template.
+Drop-in EVARIS plugin template.
 
 Copy this file, rename it (no leading underscore), fill in PLUGIN and run().
-No other file needs to change — JARVIS discovers this automatically at startup.
+No other file needs to change — EVARIS discovers this automatically at startup.
 
 ONE RULE IF YOUR PLUGIN NEEDS TO ASK A MODEL SOMETHING
     Go through `core.gemini`. Never build your own `genai.Client`.
@@ -16,7 +16,7 @@ ONE RULE IF YOUR PLUGIN NEEDS TO ASK A MODEL SOMETHING
 
     You get three things that are impossible to add afterwards: a deadline on
     every call, a ladder that steps to another model when one is out of quota or
-    not answering, and — since Mark LVI — whatever provider the user configured
+    not answering, and — in EVARIS — whatever provider the user configured
     in ⚙ → ENGINE & PROVIDERS, so your plugin keeps working on Ollama or another
     API when Gemini's text quota is gone.
 
@@ -44,7 +44,7 @@ PLUGIN = {
 def run(parameters: dict, player=None, session_memory=None) -> str:
     """
     parameters: dict of the args Gemini extracted, matching PLUGIN['parameters'].
-    player: the JarvisUI instance — use player.write_log(f"JARVIS: ...") to log,
+    player: the EvarisUI (or JarvisUI) instance — use player.write_log(f"EVARIS: ...") to log,
             same as actions/*.py. May be None.
     session_memory: reserved, usually None today (core tools mostly pass None too).
     Return a short natural-language string — this is spoken back to the user.
@@ -58,7 +58,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         return f"Sir, my_plugin failed: {e}"
     if player:
         try:
-            player.write_log(f"JARVIS: {result_text}")
+            player.write_log(f"EVARIS: {result_text}")
         except Exception:
             pass
     return result_text

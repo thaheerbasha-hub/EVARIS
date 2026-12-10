@@ -1,9 +1,9 @@
 @echo off
 cd /d "%~dp0"
-echo Starting Mark LVII Assistant...
+echo Starting EVARIS Assistant...
 ".venv\Scripts\python.exe" main.py
 if errorlevel 1 (
     echo.
-    echo An error occurred while running Mark LVII.
+    echo An error occurred while running EVARIS.
     pause
 )

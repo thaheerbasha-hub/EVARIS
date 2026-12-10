@@ -1,6 +1,4 @@
-"""gui/metrics.py — System telemetry for the HUD: CPU, memory, network, GPU and temperature.
-
-Split out of ui.py in Mark LVII; behaviour unchanged."""
+"""gui/metrics.py — System telemetry for the HUD: CPU, memory, network, GPU and temperature."""
 from __future__ import annotations
 
 import json
