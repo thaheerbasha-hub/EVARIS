@@ -248,6 +248,20 @@ class EvarisUI:
         except Exception:
             pass
 
+    def push_pitch(self, frames, hop: float, at: float) -> None:
+        """Thread-safe: post normalized vocal pitch frames [0.0..1.0] synced with speech."""
+        try:
+            self._win.hud.push_pitch(frames, hop, at)
+        except Exception:
+            pass
+
+    def set_voice_pitch(self, pitch: float) -> None:
+        """Thread-safe: update current vocal pitch [0.0..1.0]."""
+        try:
+            self._win.hud.set_voice_pitch(pitch)
+        except Exception:
+            pass
+
     def notify_phone_connected(self) -> None:
         self._win.notify_phone_connected()
 

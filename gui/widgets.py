@@ -621,21 +621,21 @@ class HoloPanel(QWidget):
         W, H = self.width(), self.height()
         cut = 11
         g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0.0, blend(C.PRI, 0.085))
-        g.setColorAt(0.18, blend(C.PRI, 0.045))
-        g.setColorAt(1.0, blend(C.PRI, 0.025))
+        g.setColorAt(0.0, blend(C.PRI, 0.11))
+        g.setColorAt(0.20, blend(C.PRI, 0.06))
+        g.setColorAt(1.0, blend(C.PRI, 0.035))
         p.setBrush(QBrush(g))
-        p.setPen(QPen(blend(C.PRI, 0.24), 1))
+        p.setPen(QPen(blend(C.PRI, 0.34), 1.1))
         p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), cut))
         # lit edges: the two chamfers and a short run along from each
-        p.setPen(QPen(blend(C.PRI, 0.85), 1.6))
+        p.setPen(QPen(blend(C.PRI, 0.92), 1.7))
         p.drawLine(QLineF(0.5, cut + 0.5, cut + 0.5, 0.5))
         p.drawLine(QLineF(cut + 0.5, 0.5, cut + 44, 0.5))
         p.drawLine(QLineF(W - 0.5, H - cut - 0.5, W - cut - 0.5, H - 0.5))
         p.drawLine(QLineF(W - cut - 0.5, H - 0.5, W - cut - 34, H - 0.5))
         if self._title:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(qcol(C.ACC)))
+            p.setBrush(QBrush(qcol(C.PRI)))
             p.drawRect(QRectF(12, 11, 3, 10))
             right = self._header_right()
             code_w = 0.0
@@ -962,42 +962,49 @@ class IconButton(QPushButton):
 
 
 class ArcLogo(QWidget):
-    """The small arc-reactor mark at the left of the header."""
+    """The EVARIS 4-pointed cosmic star badge at the left of the header."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(34, 34)
+        self.setFixedSize(36, 36)
 
     def paintEvent(self, _):
         p = QPainter(self)
         if not p.isActive():
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx = cy = 17
-        g = QRadialGradient(cx, cy, 16)
-        g.setColorAt(0, with_alpha(C.PRI, 0.55))
-        g.setColorAt(1, with_alpha(C.PRI, 0.0))
+        cx = cy = 18.0
+        g = QRadialGradient(cx, cy, 17)
+        g.setColorAt(0.0, with_alpha(C.PRI, 0.48))
+        g.setColorAt(0.6, with_alpha(C.PRI, 0.14))
+        g.setColorAt(1.0, with_alpha(C.PRI, 0.0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(g))
-        p.drawEllipse(QPointF(cx, cy), 16, 16)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(qcol(C.PRI), 1.6))
-        p.drawEllipse(QPointF(cx, cy), 13, 13)
-        p.setPen(QPen(blend(C.PRI, 0.7), 2.2))
-        for i in range(10):
-            a = math.radians(i * 36 + 90)
-            p.drawLine(QLineF(cx + math.cos(a) * 7.5, cy + math.sin(a) * 7.5,
-                              cx + math.cos(a) * 10.5, cy + math.sin(a) * 10.5))
+        p.drawEllipse(QPointF(cx, cy), 17, 17)
+
+        p.setBrush(QBrush(blend(C.PRI, 0.08)))
+        p.setPen(QPen(with_alpha(C.PRI, 0.72), 1.4))
+        p.drawEllipse(QPointF(cx, cy), 14, 14)
+
+        # 4-pointed cosmic star
+        outer = 10.2
+        inner = 2.6
+        star = QPainterPath()
+        star.moveTo(cx, cy - outer)
+        star.quadTo(cx + inner * 0.45, cy - inner * 0.45, cx + outer, cy)
+        star.quadTo(cx + inner * 0.45, cy + inner * 0.45, cx, cy + outer)
+        star.quadTo(cx - inner * 0.45, cy + inner * 0.45, cx - outer, cy)
+        star.quadTo(cx - inner * 0.45, cy - inner * 0.45, cx, cy - outer)
         p.setBrush(QBrush(qcol(C.WHITE)))
-        p.setPen(QPen(qcol(C.PRI), 1))
-        p.drawEllipse(QPointF(cx, cy), 4, 4)
+        p.setPen(QPen(qcol(C.PRI), 1.1))
+        p.drawPath(star)
         p.end()
 
 
 class StateChip(QWidget):
     """What the assistant is doing, in the middle of the header."""
 
-    _COLOURS = {"LISTENING": "GREEN", "SPEAKING": "ACC", "THINKING": "ACC2",
+    _COLOURS = {"LISTENING": "PRI", "SPEAKING": "ACC", "THINKING": "ACC2",
                 "PROCESSING": "ACC2", "MUTED": "MUTED_C"}
 
     def __init__(self, parent=None):

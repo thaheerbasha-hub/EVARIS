@@ -46,7 +46,7 @@ except Exception:      # pragma: no cover — the classic core still draws
 
 
 class HudCanvas(QWidget):
-    def __init__(self, face_path: str, assistant_name: str = "J.A.R.V.I.S", parent=None):
+    def __init__(self, face_path: str, assistant_name: str = "EVARIS", parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumSize(300, 300)
@@ -83,7 +83,7 @@ class HudCanvas(QWidget):
             from memory.config_manager import get_hud_style
             self.hud_style = get_hud_style()
         except Exception:
-            self.hud_style = "face"
+            self.hud_style = "star"
         self._core_phase = 0.0
 
         self._tick       = 0
@@ -108,8 +108,14 @@ class HudCanvas(QWidget):
 
         # Live audio reactivity: _live_amp is written from the audio threads
         # (0.0–1.0), _amp_disp is the smoothed value the paint code reads.
-        self._live_amp  = 0.0
-        self._amp_disp  = 0.0
+        # _live_pitch / _pitch_disp track normalized vocal pitch (0.0–1.0) so
+        # the EVARIS star expands and contracts smoothly with voice pitch.
+        self._live_amp    = 0.0
+        self._amp_disp    = 0.0
+        self._live_pitch  = 0.0
+        self._pitch_disp  = 0.0
+        self._star_scale  = 1.0
+        self._pitch_sched = None  # (frames, start_time, hop)
         # (frames, start_time, hop) posted by the playback thread — see
         # push_visemes(). None means "no schedule; use the plain level".
         self._visemes = None
@@ -197,91 +203,186 @@ class HudCanvas(QWidget):
         if lv > self._live_amp:
             self._live_amp = lv
 
-    def _make_grid(self, W: int, H: int) -> QPixmap:
-        """Pre-render the static backdrop — atmosphere, workshop floor, bokeh
-        and the screen frame — once per size and theme, so paintEvent blits one
-        pixmap instead of redrawing a scene every frame.
+    def push_pitch(self, frames, hop: float, at: float) -> None:
+        """Thread-safe: post normalized vocal pitch frames [0.0..1.0] synced with audio playback."""
+        try:
+            if not frames:
+                return
+            hop = max(1e-3, float(hop))
+            at = float(at)
+            new = [min(1.0, max(0.0, float(v))) for v in frames]
+            cur = self._pitch_sched
+            if cur is not None:
+                old, t0, ohop = cur
+                if abs(ohop - hop) < 1e-6:
+                    i = int(round((at - t0) / hop))
+                    if 0 <= i <= len(old) + 1:
+                        merged = old[:i] + new
+                        played = int((time.time() - t0) / hop) - 2
+                        if played > 60:
+                            merged = merged[played:]
+                            t0 += played * hop
+                        self._pitch_sched = (merged, t0, hop)
+                        return
+            self._pitch_sched = (new, at, hop)
+        except Exception:
+            pass
 
-        The floor is a perspective grid receding to a horizon with two rows of
-        lights along it, after the workshop the HUD is modelled on; the bokeh
-        are out-of-focus lights, mostly cool with a few warm. The layout is
-        seeded, so it is the same scene on every launch."""
+    def set_voice_pitch(self, pitch: float) -> None:
+        """Thread-safe scalar pitch setter [0.0..1.0]."""
+        try:
+            pv = min(1.0, max(0.0, float(pitch)))
+        except (TypeError, ValueError):
+            return
+        self._live_pitch = pv
+
+    def _make_grid(self, W: int, H: int) -> QPixmap:
+        """Pre-render the cosmic space, planet limb, mountain ridge, reflective
+        ocean, and HUD frame once per size and theme."""
         W, H = max(1, W), max(1, H)
         pm = QPixmap(W, H)
         pm.fill(qcol(C.BG))
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx = W / 2
+        cx = W / 2.0
+        hy = H * 0.78
 
-        g = QRadialGradient(cx, H * 0.42, max(W, H) * 0.62)
-        g.setColorAt(0.0, blend(C.PRI, 0.10))
-        g.setColorAt(0.55, blend(C.PRI, 0.035))
-        g.setColorAt(1.0, qcol(C.BG))
-        p.fillRect(QRectF(0, 0, W, H), QBrush(g))
+        # 1. Cosmic sky gradient
+        sky = QLinearGradient(0, 0, 0, hy)
+        sky.setColorAt(0.00, blend(C.BG, 1.0))
+        sky.setColorAt(0.45, blend(C.PRI, 0.06))
+        sky.setColorAt(0.84, blend(C.PRI, 0.14))
+        sky.setColorAt(1.00, blend(C.PRI, 0.24))
+        p.fillRect(QRectF(0, 0, W, hy), QBrush(sky))
 
-        hy, vy = H * 0.70, H * 0.52
-        p.save()
-        p.setClipRect(QRectF(0, hy, W, H - hy))
-        for i in range(-14, 15):
-            x = cx + i * W * 0.11
-            p.setPen(QPen(blend(C.PRI, 0.10 * (1 - abs(i) / 16)), 1))
-            p.drawLine(QLineF(cx + (x - cx) * 0.05, vy, x, H))
-        y, step = hy, 5.0
-        while y < H:
-            k = (y - hy) / max(1.0, H - hy)
-            p.setPen(QPen(blend(C.PRI, 0.03 + 0.09 * k), 1))
-            p.drawLine(QLineF(0, y, W, y))
-            y += step
-            step *= 1.28
-        p.setPen(Qt.PenStyle.NoPen)
-        for side in (-1, 1):
-            for j in range(3, 12):
-                t = j / 11
-                x = cx + side * (W * 0.16 + t * t * W * 0.26)
-                yy = hy + (H - hy) * t * t
-                rr = (0.6 + 1.4 * t) * 3
-                gg = QRadialGradient(x, yy, rr)
-                gg.setColorAt(0.0, with_alpha(C.WHITE, 0.30 * (0.3 + t)))
-                gg.setColorAt(0.35, with_alpha(C.PRI, 0.12 * (0.3 + t)))
-                gg.setColorAt(1.0, with_alpha(C.PRI, 0.0))
-                p.setBrush(QBrush(gg))
-                p.drawEllipse(QPointF(x, yy), rr, rr)
-        p.restore()
+        # Soft cosmic nebula glow behind the star and along horizon
+        neb = QRadialGradient(cx, H * 0.42, max(W, H) * 0.56)
+        neb.setColorAt(0.00, with_alpha(C.PRI, 0.18))
+        neb.setColorAt(0.45, with_alpha(C.PRI, 0.06))
+        neb.setColorAt(1.00, with_alpha(C.PRI, 0.0))
+        p.fillRect(QRectF(0, 0, W, hy), QBrush(neb))
 
-        lg = QLinearGradient(0, 0, W, 0)
-        lg.setColorAt(0.0, with_alpha(C.PRI, 0.0))
-        lg.setColorAt(0.5, with_alpha(C.PRI, 0.35))
-        lg.setColorAt(1.0, with_alpha(C.PRI, 0.0))
-        p.setPen(QPen(QBrush(lg), 1))
-        p.drawLine(QLineF(0, hy, W, hy))
+        h_glow = QRadialGradient(cx, hy, W * 0.46)
+        h_glow.setColorAt(0.00, with_alpha(C.WHITE, 0.26))
+        h_glow.setColorAt(0.35, with_alpha(C.PRI, 0.14))
+        h_glow.setColorAt(1.00, with_alpha(C.PRI, 0.0))
+        p.fillRect(QRectF(0, hy * 0.45, W, hy * 0.55), QBrush(h_glow))
 
+        # 2. Starfield — crisp cosmic pinpoints across upper sky
         rnd = random.Random(57)
         p.setPen(Qt.PenStyle.NoPen)
-        for _ in range(int(W * H / 9000)):
-            x, yy = rnd.uniform(0, W), rnd.uniform(0, H * 0.72)
-            rr = rnd.uniform(0.8, 3.2) * 3
-            warm = rnd.random() < 0.12
-            c = C.ACC2 if warm else (C.WHITE if rnd.random() < 0.3 else C.PRI)
-            a = rnd.uniform(0.08, 0.40)
-            gg = QRadialGradient(x, yy, rr)
-            gg.setColorAt(0.0, with_alpha(c, a))
-            gg.setColorAt(1.0, with_alpha(c, 0.0))
-            p.setBrush(QBrush(gg))
-            p.drawEllipse(QPointF(x, yy), rr, rr)
+        star_n = max(110, int(W * H / 2600))
+        for i in range(star_n):
+            x = rnd.uniform(10, W - 10)
+            yy = rnd.uniform(10, hy - 10)
+            bright = (i % 13 == 0)
+            rr = rnd.uniform(1.0, 1.8) if bright else rnd.uniform(0.5, 1.1)
+            col = C.WHITE if (bright or rnd.random() < 0.55) else C.PRI
+            a = rnd.uniform(0.42, 0.90) if bright else rnd.uniform(0.16, 0.50)
+            if bright:
+                sg = QRadialGradient(x, yy, rr * 2.4)
+                sg.setColorAt(0.0, with_alpha(col, a))
+                sg.setColorAt(1.0, with_alpha(col, 0.0))
+                p.setBrush(QBrush(sg))
+                p.drawEllipse(QPointF(x, yy), rr * 2.4, rr * 2.4)
+            p.setBrush(QBrush(with_alpha(col, a)))
+            p.drawEllipse(QPointF(x, yy), rr * 0.55, rr * 0.55)
 
-        # the screen's edge: a thin chamfered frame with lit corners
-        m, cut, arm = 6, 16, 46
+        # 3. Glowing planet limb tucked along the far right edge
+        pr = max(W * 0.34, H * 0.44)
+        px = W * 0.85 + pr * 0.92
+        py = H * 0.35
+        p.save()
+        p.setClipRect(QRectF(0, 0, W, hy + 2))
+        atmo = QRadialGradient(px, py, pr * 1.14)
+        atmo.setColorAt(0.82, with_alpha(C.PRI, 0.0))
+        atmo.setColorAt(0.88, with_alpha(C.PRI, 0.34))
+        atmo.setColorAt(0.94, with_alpha(C.PRI, 0.12))
+        atmo.setColorAt(1.00, with_alpha(C.PRI, 0.0))
+        p.setBrush(QBrush(atmo))
+        p.drawEllipse(QPointF(px, py), pr * 1.14, pr * 1.14)
+
+        planet_body = QRadialGradient(px - pr * 0.72, py - pr * 0.08, pr * 1.18)
+        planet_body.setColorAt(0.00, blend(C.PRI, 0.28))
+        planet_body.setColorAt(0.24, blend(C.PRI, 0.10))
+        planet_body.setColorAt(0.62, blend(C.BG, 0.97))
+        planet_body.setColorAt(1.00, qcol(C.BG))
+        p.setBrush(QBrush(planet_body))
+        p.setPen(QPen(with_alpha(C.WHITE, 0.82), 1.6))
+        p.drawEllipse(QPointF(px, py), pr, pr)
+        p.restore()
+
+        # 4. Distant mountain silhouettes along the horizon
+        from PyQt6.QtGui import QPolygonF
+        far_pts = [
+            (0.0, hy), (0.0, hy - H * 0.065), (W * 0.08, hy - H * 0.095),
+            (W * 0.16, hy - H * 0.048), (W * 0.25, hy - H * 0.072),
+            (W * 0.34, hy - H * 0.025), (W * 0.45, hy - H * 0.008),
+            (W * 0.55, hy - H * 0.008), (W * 0.67, hy - H * 0.030),
+            (W * 0.77, hy - H * 0.068), (W * 0.87, hy - H * 0.045),
+            (W * 0.94, hy - H * 0.082), (W, hy - H * 0.055), (W, hy),
+        ]
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(blend(C.PRI, 0.07)))
+        p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in far_pts]))
+
+        near_pts = [
+            (0.0, hy), (0.0, hy - H * 0.042), (W * 0.11, hy - H * 0.058),
+            (W * 0.22, hy - H * 0.022), (W * 0.36, hy - H * 0.006),
+            (W * 0.64, hy - H * 0.006), (W * 0.78, hy - H * 0.036),
+            (W * 0.90, hy - H * 0.052), (W, hy - H * 0.032), (W, hy),
+        ]
+        p.setBrush(QBrush(blend(C.BG, 0.92)))
+        p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in near_pts]))
+
+        # 5. Reflective water surface (hy..H)
+        water = QLinearGradient(0, hy, 0, H)
+        water.setColorAt(0.00, blend(C.PRI, 0.16))
+        water.setColorAt(0.32, blend(C.PRI, 0.065))
+        water.setColorAt(1.00, qcol(C.BG))
+        p.fillRect(QRectF(0, hy, W, H - hy), QBrush(water))
+
+        # Central water light column reflection
+        refl = QRadialGradient(cx, hy + (H - hy) * 0.22, W * 0.30)
+        refl.setColorAt(0.00, with_alpha(C.WHITE, 0.20))
+        refl.setColorAt(0.45, with_alpha(C.PRI, 0.10))
+        refl.setColorAt(1.00, with_alpha(C.PRI, 0.0))
+        p.fillRect(QRectF(0, hy, W, H - hy), QBrush(refl))
+
+        # Subtle horizon highlight & water ripples
+        hl = QLinearGradient(0, 0, W, 0)
+        hl.setColorAt(0.0, with_alpha(C.PRI, 0.04))
+        hl.setColorAt(0.5, with_alpha(C.WHITE, 0.45))
+        hl.setColorAt(1.0, with_alpha(C.PRI, 0.04))
+        p.setPen(QPen(QBrush(hl), 1.0))
+        p.drawLine(QLineF(0, hy, W, hy))
+
+        y, step = hy + 4.0, 4.5
+        while y < H - 8:
+            k = (y - hy) / max(1.0, H - hy)
+            span_w = W * (0.28 + 0.50 * k)
+            rg = QLinearGradient(cx - span_w, 0, cx + span_w, 0)
+            rg.setColorAt(0.0, with_alpha(C.PRI, 0.0))
+            rg.setColorAt(0.5, with_alpha(C.PRI, 0.14 * (1.0 - 0.55 * k)))
+            rg.setColorAt(1.0, with_alpha(C.PRI, 0.0))
+            p.setPen(QPen(QBrush(rg), 1.0))
+            p.drawLine(QLineF(cx - span_w, y, cx + span_w, y))
+            y += step
+            step *= 1.18
+
+        # 6. Thin chamfered frame with glowing corners
+        m, cut, arm = 6, 15, 44
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(blend(C.PRI, 0.20), 1))
+        p.setPen(QPen(blend(C.PRI, 0.28), 1.1))
         p.drawPolygon(chamfer(QRectF(m, m, W - 2 * m, H - 2 * m), cut, ("tl", "tr", "br", "bl")))
-        p.setPen(QPen(blend(C.PRI, 0.9), 1.8))
+        p.setPen(QPen(blend(C.PRI, 0.92), 1.8))
         for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
             x0 = m if sx > 0 else W - m
             y0 = m if sy > 0 else H - m
             p.drawLine(QLineF(x0, y0 + sy * (cut + arm), x0, y0 + sy * cut))
             p.drawLine(QLineF(x0, y0 + sy * cut, x0 + sx * cut, y0))
         p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=2.2))
-        p.setPen(QPen(blend(C.PRI, 0.55)))
+        p.setPen(QPen(blend(C.PRI, 0.68)))
         p.drawText(QRectF(m + 24, m + 8, 260, 16), Qt.AlignmentFlag.AlignVCenter, "VOICE INTERFACE")
         p.end()
         return pm
@@ -319,11 +420,29 @@ class HudCanvas(QWidget):
                 self._visemes = None        # schedule spent
                 self._vis_i = None
 
+        # Advance synced vocal pitch timeline on the same clock as visemes.
+        psched = self._pitch_sched
+        if psched is not None:
+            pframes, pt0, phop = psched
+            pi = int((now - pt0) / phop)
+            if 0 <= pi < len(pframes):
+                pval = pframes[pi]
+                if pval > self._live_pitch:
+                    self._live_pitch = pval
+                else:
+                    self._live_pitch += (pval - self._live_pitch) * 0.55
+            elif pi >= len(pframes):
+                self._pitch_sched = None
+
         # Audio threads push peaks into _live_amp; decay it toward silence so
         # gaps between chunks fade out instead of freezing, then smooth it.
         self._live_amp *= 0.86
         self._amp_disp += (self._live_amp - self._amp_disp) * 0.45
         amp = self._amp_disp
+
+        self._live_pitch *= 0.90
+        self._pitch_disp += (self._live_pitch - self._pitch_disp) * 0.40
+        pitch = self._pitch_disp
 
         # The avatar animates off the very same smoothed level the waveform
         # uses — one audio source, so the mouth can never drift out of sync.
@@ -334,7 +453,20 @@ class HudCanvas(QWidget):
         # starts talking. Same lesson the head's sway taught.
         self._core_phase += min(0.10, max(0.0, dt))
 
-        if self._avatar is not None and self.hud_style == "face":
+        if self.hud_style == "star":
+            t = self._core_phase
+            if self.muted:
+                tgt = 0.90
+            elif self.speaking or amp > 0.03:
+                breath = 0.015 * math.sin(t * 2.2)
+                tgt = 0.88 + 0.34 * amp + 0.38 * pitch + breath
+            elif self.state in ("THINKING", "PROCESSING"):
+                tgt = 1.00 + 0.05 * math.sin(t * 3.8)
+            else:
+                tgt = 0.99 + 0.025 * math.sin(t * 1.4) + 0.14 * amp
+            rate = 0.42 if (self.speaking or amp > 0.03) else 0.16
+            self._star_scale += (tgt - self._star_scale) * rate
+        elif self._avatar is not None and self.hud_style == "face":
             self._avatar.step(dt, amp, speaking=self.speaking,
                               muted=self.muted, state=self.state,
                               v_open=v_open, v_wide=v_wide or 0.0,
@@ -424,6 +556,119 @@ class HudCanvas(QWidget):
         if self.state == "LISTENING":
             return qcol(C.PRI), qcol(C.GREEN)
         return qcol(C.PRI), qcol(C.PRI_DIM)
+
+    def _paint_star(self, p: QPainter, cx: float, cy: float, r: float,
+                    W: float = 0.0, H: float = 0.0) -> None:
+        """Draw the animated EVARIS 4-pointed cosmic star, tilted orbital ring,
+        and spaced EVARIS wordmark. Expands and contracts with voice pitch & level."""
+        main, acc = self._core_colours()
+        amp = self._amp_disp
+        pitch = self._pitch_disp
+        t = self._core_phase
+        live = (self.speaking or amp > 0.03) and not self.muted
+        active_col = qcol(C.MUTED_C) if self.muted else main
+
+        star_cy = cy - r * 0.15
+        sc = self._star_scale
+        star_r = r * 0.28 * sc
+        tip_v = star_r * (1.06 + (0.20 * pitch + 0.12 * amp if live else 0.0))
+        tip_h = star_r * (0.96 + (0.14 * amp + 0.10 * pitch if live else 0.0))
+        waist = star_r * (0.27 - (0.04 * pitch if live else 0.0))
+
+        # 1. Soft radial bloom behind the star (expands & brightens with pitch/amp)
+        halo_r = star_r * (2.6 + 0.95 * pitch + 0.85 * amp)
+        p.setPen(Qt.PenStyle.NoPen)
+        hg = QRadialGradient(cx, star_cy, halo_r)
+        hg.setColorAt(0.00, with_alpha(C.WHITE, min(0.85, 0.24 + 0.42 * amp + 0.22 * pitch)))
+        hg.setColorAt(0.32, with_alpha(active_col, min(0.70, 0.22 + 0.30 * amp + 0.16 * pitch)))
+        hg.setColorAt(0.68, with_alpha(active_col, 0.06))
+        hg.setColorAt(1.00, with_alpha(active_col, 0.0))
+        p.setBrush(QBrush(hg))
+        p.drawEllipse(QPointF(cx, star_cy), halo_r, halo_r)
+
+        # 2. Tilted 3-D orbital ring (back half behind the star)
+        orb_rx = r * (0.78 + (0.09 * amp + 0.07 * pitch if live else 0.015 * math.sin(t * 1.4)))
+        orb_ry = orb_rx * 0.22
+        tilt_deg = -19.0 + (2.4 * math.sin(t * 2.1) * pitch if live else 0.0)
+        orb_box = QRectF(-orb_rx, -orb_ry, orb_rx * 2.0, orb_ry * 2.0)
+
+        p.save()
+        p.translate(cx, star_cy)
+        p.rotate(tilt_deg)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(with_alpha(active_col, 0.38 + 0.22 * amp), 1.4))
+        p.drawArc(orb_box, 0, 180 * 16)
+        p.restore()
+
+        # 3. 4-pointed EVARIS cosmic star
+        def _star_path(vh: float, hh: float, ww: float) -> QPainterPath:
+            sp = QPainterPath()
+            sp.moveTo(cx, star_cy - vh)
+            sp.quadTo(cx + ww * 0.44, star_cy - ww * 0.44, cx + hh, star_cy)
+            sp.quadTo(cx + ww * 0.44, star_cy + ww * 0.44, cx, star_cy + vh)
+            sp.quadTo(cx - ww * 0.44, star_cy + ww * 0.44, cx - hh, star_cy)
+            sp.quadTo(cx - ww * 0.44, star_cy - ww * 0.44, cx, star_cy - vh)
+            return sp
+
+        outer_star = _star_path(tip_v, tip_h, waist)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(with_alpha(active_col, 0.34 + 0.36 * amp), 7.0))
+        p.drawPath(outer_star)
+
+        fill = QRadialGradient(cx, star_cy, max(tip_v, tip_h))
+        fill.setColorAt(0.00, qcol(C.WHITE))
+        fill.setColorAt(0.35, with_alpha(active_col, 0.92))
+        fill.setColorAt(1.00, with_alpha(active_col, 0.98))
+        p.setBrush(QBrush(fill))
+        p.setPen(QPen(with_alpha(C.WHITE, 0.95), 1.8))
+        p.drawPath(outer_star)
+
+        # Crisp dark-sapphire inner facet matching the EVARIS emblem
+        inner_star = _star_path(tip_v * 0.68, tip_h * 0.68, waist * 0.60)
+        inner_fill = QRadialGradient(cx, star_cy, tip_v * 0.70)
+        inner_fill.setColorAt(0.00, blend(active_col, 0.34 if live else 0.20))
+        inner_fill.setColorAt(0.55, blend(C.BG, 0.90))
+        inner_fill.setColorAt(1.00, qcol(C.BG))
+        p.setBrush(QBrush(inner_fill))
+        p.setPen(QPen(with_alpha(active_col, 0.78), 1.1))
+        p.drawPath(inner_star)
+
+        # 4. Front half of the orbital ring + subtle moving tracer glint
+        p.save()
+        p.translate(cx, star_cy)
+        p.rotate(tilt_deg)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(with_alpha(active_col, 0.28 + 0.30 * amp), 4.0))
+        p.drawArc(orb_box, 180 * 16, 180 * 16)
+        p.setPen(QPen(with_alpha(C.WHITE, 0.72 + 0.24 * amp), 1.3))
+        p.drawArc(orb_box, 180 * 16, 180 * 16)
+
+        spin = t * (1.8 if live else 0.75)
+        tx = orb_rx * math.cos(spin)
+        ty = orb_ry * math.sin(spin)
+        mg = QRadialGradient(tx, ty, 4.5)
+        mg.setColorAt(0.0, with_alpha(C.WHITE, 0.95))
+        mg.setColorAt(1.0, with_alpha(active_col, 0.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(mg))
+        p.drawEllipse(QPointF(tx, ty), 4.5, 4.5)
+        p.restore()
+
+        # 5. Wide-spaced EVARIS wordmark underneath
+        name = (self._assistant_name or "EVARIS").upper()
+        if name:
+            space = max(8.0, min(20.0, r * 0.095))
+            fsz = max(14, min(26, int(r * 0.14)))
+            f = px_font(fsz, QFont.Weight.Light)
+            f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, space)
+            p.setFont(f)
+            wy = star_cy + max(tip_v, orb_rx * 0.38) + r * 0.22
+            p.setPen(QPen(with_alpha(active_col, 0.30 + 0.25 * amp)))
+            p.drawText(QRectF(cx - W * 0.45, wy - fsz + 1, W * 0.90, fsz * 2.0),
+                       Qt.AlignmentFlag.AlignCenter, name)
+            p.setPen(QPen(with_alpha(C.WHITE, 0.88 + 0.12 * min(1.0, amp * 2))))
+            p.drawText(QRectF(cx - W * 0.45, wy - fsz, W * 0.90, fsz * 2.0),
+                       Qt.AlignmentFlag.AlignCenter, name)
 
     def _paint_core(self, p: QPainter, cx: float, cy: float, r: float,
                     W: float = 0.0, H: float = 0.0):
@@ -608,7 +853,10 @@ class HudCanvas(QWidget):
         band_t = 30.0
         band_h = max(60.0, sy - 14.0 - band_t)
 
-        if self._avatar is not None and self.hud_style == "face":
+        if self.hud_style == "star":
+            r_star = min(W * 0.42, band_h * 0.46)
+            self._paint_star(p, cx, band_t + band_h * 0.48, r_star, W, band_h)
+        elif self._avatar is not None and self.hud_style == "face":
             r_head = min(fw * 0.355, band_h / (self._avatar.SPAN + 0.08))
             head_cy = band_t + (band_h - self._avatar.SPAN * r_head) / 2.0 + r_head
             if self.muted:
@@ -641,7 +889,7 @@ class HudCanvas(QWidget):
         elif self.state in ("THINKING", "PROCESSING"):
             txt, col = self.state, qcol(C.ACC2)
         elif self.state == "LISTENING":
-            txt, col = "LISTENING", qcol(C.GREEN)
+            txt, col = "LISTENING", qcol(C.PRI)
         else:
             txt, col = str(self.state), qcol(C.PRI)
         p.setFont(px_font(13, QFont.Weight.DemiBold, spacing=5))

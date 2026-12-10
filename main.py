@@ -254,6 +254,57 @@ def _pcm_visemes(samples, sr: int = 24000):
         return []
 
 
+def _pcm_pitch(samples, sr: int = 24000) -> list[float]:
+    """Estimate normalized vocal pitch [0.0..1.0] per 20 ms hop via autocorrelation
+    over human vocal fundamentals (80-360 Hz), with a fast spectral-brightness fallback."""
+    try:
+        x = np.asarray(samples, dtype=np.float32)
+        if x.size < _VIS_WIN:
+            return []
+        lag_min = max(8, int(sr // 360))
+        lag_max = min(_VIS_WIN // 2, int(sr // 80))
+        if lag_max <= lag_min:
+            return []
+        win = np.hanning(_VIS_WIN).astype(np.float32)
+        freqs = np.fft.rfftfreq(_VIS_WIN, 1.0 / sr)
+        band = (freqs >= 85) & (freqs <= 3200)
+        f_band = freqs[band]
+
+        out: list[float] = []
+        for start in range(0, x.size, _VIS_HOP):
+            level = _pcm_level(x[start:start + _VIS_HOP])
+            if level <= 0.01:
+                out.append(0.0)
+                continue
+            seg = x[start:start + _VIS_WIN]
+            if seg.size < _VIS_WIN:
+                seg = np.concatenate([seg, np.zeros(_VIS_WIN - seg.size, dtype=np.float32)])
+            seg = seg - seg.mean()
+            energy = float(np.dot(seg, seg))
+            if energy <= 1e-6:
+                out.append(0.0)
+                continue
+
+            # Autocorrelation peak for fundamental frequency f0
+            ac = np.correlate(seg, seg, mode="full")[_VIS_WIN - 1:]
+            sub = ac[lag_min:lag_max + 1]
+            idx = int(np.argmax(sub))
+            clarity = float(sub[idx]) / energy
+            if clarity >= 0.25:
+                f0 = sr / float(lag_min + idx)
+                p_norm = (f0 - 85.0) / (340.0 - 85.0)
+            else:
+                # Unvoiced/expressive consonant fallback: spectral centroid
+                mag = np.abs(np.fft.rfft(seg * win))[band]
+                s_mag = float(mag.sum())
+                centroid = float((f_band * mag).sum() / (s_mag + 1e-6))
+                p_norm = (centroid - 350.0) / (2600.0 - 350.0)
+            out.append(float(min(1.0, max(0.0, p_norm))))
+        return out
+    except Exception:
+        return []
+
+
 def _describe_tools(declarations) -> str:
     """One line per capability, straight from the live tool declarations.
 
@@ -2199,6 +2250,9 @@ class EvarisLive:
                     if frames:
                         frames = self._visemes.frames(frames, hop)
                         self.ui.push_visemes(frames, hop, at)
+                        pitches = _pcm_pitch(pcm, sr=RECEIVE_SAMPLE_RATE)
+                        if pitches:
+                            self.ui.push_pitch(pitches, hop, at)
                         # Barge-in needs to know what we are playing, not just
                         # how loud: the guard subtracts this from the microphone.
                         self._out_level = max(f[0] for f in frames)
@@ -2207,6 +2261,9 @@ class EvarisLive:
                     else:
                         lvl = _pcm_level(pcm)
                         self.ui.set_audio_level(lvl)
+                        pitches = _pcm_pitch(pcm, sr=RECEIVE_SAMPLE_RATE)
+                        if pitches:
+                            self.ui.set_voice_pitch(max(pitches))
                         self._out_level = lvl
                         self._echo.note_output(pcm, RECEIVE_SAMPLE_RATE, lvl)
                 except Exception:
