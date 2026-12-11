@@ -14,6 +14,9 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
+CONVERSATION_HISTORY_PATH = BASE_DIR / "memory" / "conversation_history.json"
+CONVERSATION_MAX_TURNS = 200
+CONVERSATION_MAX_CHARS = 64_000
 _lock            = Lock()
 MAX_VALUE_LENGTH = 380
 
@@ -423,12 +426,142 @@ def forget(key: str, category: str = "notes") -> str:
 forget_memory = forget
 
 
+# ── Shared conversation history with persona speaker tags ──────────────────
+
+_GENERIC_AI_LABELS = {"ai", "assistant", "model", "bot", "system_ai", ""}
+_USER_LABELS = {"user", "you", "human"}
+
+
+def get_active_persona_tag(persona: str | None = None) -> str:
+    """Return the active persona speaker tag ('Vision' or EVARIS's configured name).
+    Never returns generic labels like 'AI' or 'Assistant'."""
+    if persona is not None:
+        raw = str(persona).strip()
+        low = raw.lower()
+        if low == "vision":
+            return "Vision"
+        if low == "evaris":
+            try:
+                from memory.config_manager import load_api_keys
+                name = str(load_api_keys().get("assistant_name") or "").strip()
+                return name or "EVARIS"
+            except Exception:
+                return "EVARIS"
+        if low not in _GENERIC_AI_LABELS:
+            return raw
+
+    try:
+        from memory.config_manager import get_assistant_model, load_api_keys
+        if get_assistant_model() == "vision":
+            return "Vision"
+        name = str(load_api_keys().get("assistant_name") or "").strip()
+        return name or "EVARIS"
+    except Exception:
+        return "EVARIS"
+
+
+def format_speaker_line(speaker: str, text: str, *,
+                        persona: str | None = None) -> tuple[str, str]:
+    """Normalize speaker tag ('User', 'Vision', or 'EVARIS') and return `(tag, formatted_line)`."""
+    clean = str(text or "").strip()
+    raw = str(speaker or "").strip().rstrip(":")
+    low = raw.lower()
+    if low in _USER_LABELS:
+        tag = "User"
+    elif low in _GENERIC_AI_LABELS:
+        tag = get_active_persona_tag(persona)
+    elif low == "vision":
+        tag = "Vision"
+    else:
+        tag = raw
+    return tag, (f"{tag}: {clean}" if clean else f"{tag}:")
+
+
+def _load_history_unlocked() -> list[dict]:
+    if not CONVERSATION_HISTORY_PATH.exists():
+        return []
+    try:
+        raw = json.loads(CONVERSATION_HISTORY_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [
+                e for e in raw
+                if isinstance(e, dict) and e.get("speaker") and e.get("text")
+            ]
+    except Exception as e:
+        print(f"[Memory] ⚠️ Conversation history load error: {e}")
+    return []
+
+
+def log_conversation_turn(speaker: str, text: str, *,
+                          persona: str | None = None) -> str:
+    """Append one speaker-tagged turn ('User:', 'EVARIS:', or 'Vision:') to the
+    single shared unbroken conversation history file and return the formatted line."""
+    clean = str(text or "").strip()
+    if not clean:
+        return ""
+    tag, line = format_speaker_line(speaker, clean, persona=persona)
+    entry = {
+        "speaker": tag,
+        "text":    clean,
+        "ts":      datetime.now().isoformat(timespec="seconds"),
+    }
+    with _lock:
+        hist = _load_history_unlocked()
+        # Avoid back-to-back duplicate append of identical consecutive lines
+        if hist and hist[-1].get("speaker") == tag and hist[-1].get("text") == clean:
+            return line
+        hist.append(entry)
+        if len(hist) > CONVERSATION_MAX_TURNS:
+            hist = hist[-CONVERSATION_MAX_TURNS:]
+        total, cut = 0, 0
+        for i in range(len(hist) - 1, -1, -1):
+            total += len(hist[i].get("speaker", "")) + len(hist[i].get("text", "")) + 2
+            if total > CONVERSATION_MAX_CHARS and (len(hist) - i) > 6:
+                cut = i + 1
+                break
+        if cut:
+            hist = hist[cut:]
+        CONVERSATION_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONVERSATION_HISTORY_PATH.write_text(
+            json.dumps(hist, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return line
+
+
+def load_conversation_history(max_turns: int = 24,
+                              max_chars: int = 16_000) -> list[dict]:
+    """Return recent shared conversation turns across all personas."""
+    with _lock:
+        hist = _load_history_unlocked()
+    if not hist:
+        return []
+    tail = hist[-max(1, max_turns):]
+    total, cut = 0, 0
+    for i in range(len(tail) - 1, -1, -1):
+        total += len(tail[i].get("speaker", "")) + len(tail[i].get("text", "")) + 2
+        if total > max_chars and (len(tail) - i) > 4:
+            cut = i + 1
+            break
+    return tail[cut:] if cut else tail
+
+
+def format_conversation_history(max_turns: int = 24,
+                                max_chars: int = 16_000) -> list[str]:
+    """Return `[f"{speaker}: {text}", ...]` from the unbroken shared history."""
+    return [
+        f"{e['speaker']}: {e['text']}"
+        for e in load_conversation_history(max_turns=max_turns, max_chars=max_chars)
+    ]
+
+
 # ── Session memory ─────────────────────────────────────────────────────────────
 
 _SESSION_MAX = 3   # safety cap — in practice 0-1 entries after pop
 
 
-def save_session_summary(summary: str, language: str = "") -> None:
+def save_session_summary(summary: str, language: str = "",
+                         persona: str | None = None) -> None:
     """Append a 1-2 sentence session summary to long_term.json['sessions']."""
     summary = (summary or "").strip()
     if not summary:
@@ -439,6 +572,7 @@ def save_session_summary(summary: str, language: str = "") -> None:
         sessions = []
     entry: dict = {
         "date":    datetime.now().strftime("%Y-%m-%d"),
+        "persona": get_active_persona_tag(persona),
         "summary": summary[:280],
     }
     if language:

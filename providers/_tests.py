@@ -1171,9 +1171,98 @@ def test_character_models_and_voice_routing():
             save_assistant_model(DEFAULT_ASSISTANT_MODEL)
 
 
+def test_shared_persona_memory_and_prompts():
+    print("\n[22] Shared speaker-tagged memory and full Vision persona routing")
+    from memory.config_manager import (
+        DEFAULT_ASSISTANT_MODEL, load_api_keys, save_assistant_model,
+    )
+    from memory import memory_manager as mm
+    import main as ev_main
+
+    prev_cfg = load_api_keys()
+    prev_model = prev_cfg.get("assistant_model")
+    hist_path = mm.CONVERSATION_HISTORY_PATH
+    had_hist = hist_path.exists()
+    orig_hist = hist_path.read_text(encoding="utf-8") if had_hist else None
+    try:
+        hist_path.unlink(missing_ok=True)
+        save_assistant_model("evaris")
+        evaris_tag = mm.get_active_persona_tag("evaris")
+        l1 = mm.log_conversation_turn("User", "I love apples")
+        l2 = mm.log_conversation_turn("AI", "Noted, sir.")
+        save_assistant_model("vision")
+        l3 = mm.log_conversation_turn("User", "Who am I speaking with?")
+        l4 = mm.log_conversation_turn("Assistant", "My name is Vision, sir.")
+
+        check("generic AI tag resolves to active EVARIS persona",
+              l2 == f"{evaris_tag}: Noted, sir.", repr(l2))
+        check("generic Assistant tag resolves to active Vision persona",
+              l4 == "Vision: My name is Vision, sir.", repr(l4))
+
+        shared = mm.format_conversation_history()
+        check("both personas share the exact unbroken conversation history array",
+              shared == [
+                  "User: I love apples",
+                  f"{evaris_tag}: Noted, sir.",
+                  "User: Who am I speaking with?",
+                  "Vision: My name is Vision, sir.",
+              ],
+              str(shared))
+
+        p_vis = ev_main._load_system_prompt("vision")
+        p_eva = ev_main._load_system_prompt("evaris")
+        check("Vision prompt contains synthezoid personality & never EVARIS rule",
+              "Vision, the highly advanced synthezoid" in p_vis
+              and "never call yourself EVARIS" in p_vis)
+        check("Both prompts contain shared conversation history speaker-tag rules",
+              "[SHARED CONVERSATION HISTORY]" in p_vis
+              and "[SHARED CONVERSATION HISTORY]" in p_eva)
+
+        # Verify EvarisLive._build_config switches name & prompt per model
+        save_assistant_model("vision")
+        dummy = object.__new__(ev_main.EvarisLive)
+        dummy._action_registry = type("R", (), {"get_tool_declarations": staticmethod(lambda: [])})()
+        dummy._plugin_registry = type("R", (), {"get_tool_declarations": staticmethod(lambda: [])})()
+        dummy._engine_caps = None
+        dummy._resume_handle = None
+        dummy._recent_history = shared
+        dummy._compression_tuned = True
+        dummy._enhanced_live = True
+        dummy._tuned_live = False
+        cfg_v = dummy._build_config()
+        si_v = cfg_v.system_instruction if isinstance(cfg_v.system_instruction, str) else str(cfg_v.system_instruction)
+        vname_v = cfg_v.speech_config.voice_config.prebuilt_voice_config.voice_name
+        check("Vision session sets identity=Vision, Orus voice, and inherits shared history",
+              dummy._asst_name == "Vision"
+              and vname_v == "Orus"
+              and "Your name is Vision." in si_v
+              and f"{evaris_tag}: Noted, sir." in si_v,
+              f"name={dummy._asst_name} voice={vname_v}")
+
+        save_assistant_model("evaris")
+        cfg_e = dummy._build_config()
+        vname_e = cfg_e.speech_config.voice_config.prebuilt_voice_config.voice_name
+        check("EVARIS session switches identity back and keeps shared history",
+              dummy._asst_name == evaris_tag
+              and vname_e != "Orus"
+              and "Vision: My name is Vision, sir." in str(cfg_e.system_instruction),
+              f"name={dummy._asst_name} voice={vname_e}")
+    finally:
+        if prev_model:
+            save_assistant_model(prev_model)
+        else:
+            save_assistant_model(DEFAULT_ASSISTANT_MODEL)
+        if had_hist and orig_hist is not None:
+            hist_path.write_text(orig_hist, encoding="utf-8")
+        else:
+            hist_path.unlink(missing_ok=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 async def main() -> int:
     print("providers self-test")
+    # Run non-GUI persona/memory test before Qt tests so sounddevice & Qt init stay isolated cleanly
+    test_shared_persona_memory_and_prompts()
     await test_real_caller_shapes()
     await test_taskgroup_and_tool_loop()
     await test_full_stack_over_http()

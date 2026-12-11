@@ -378,7 +378,12 @@ class MainWindow(QMainWindow):
         from memory.config_manager import get_brief_enabled as _gbe
         self._update_brief_btn(_gbe())
 
-        self._log._ai_name_lc = self._assistant_name.lower()
+        try:
+            from memory.config_manager import get_assistant_model as _gam
+            _m0 = _gam()
+        except Exception:
+            _m0 = "evaris"
+        self._log._ai_name_lc = "vision" if _m0 == "vision" else self._assistant_name.lower()
 
         self._clock_tmr = QTimer(self)
         self._clock_tmr.timeout.connect(self._tick_clock)
@@ -2685,8 +2690,10 @@ class MainWindow(QMainWindow):
         save_hud_style("face")
         try:
             self.hud.set_assistant_model(m)
+            self.hud._assistant_name = "VISION" if m == "vision" else self._assistant_name.upper()
         except Exception:
             pass
+        self._log._ai_name_lc = "vision" if m == "vision" else self._assistant_name.lower()
         self._refresh_hud_btn()
         self._refresh_identity_rows()
         label = "Vision (3D face)" if m == "vision" else "EVARIS (Hologram face)"
@@ -2718,7 +2725,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(display if display == APP_VERSION else f"{display} — {APP_VERSION}")
         self._title_lbl.setText(display)
         self._title_lbl.setToolTip(self._subtitle(display))
-        self._log._ai_name_lc = self._assistant_name.lower()
+        try:
+            from memory.config_manager import get_assistant_model as _gam
+            _m0 = _gam()
+        except Exception:
+            _m0 = "evaris"
+        self._log._ai_name_lc = "vision" if _m0 == "vision" else self._assistant_name.lower()
         self.hud._assistant_name = display
 
         color_changed = False

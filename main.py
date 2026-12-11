@@ -63,6 +63,7 @@ from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
+    log_conversation_turn, format_conversation_history,
 )
 
 # The file-backed tools (open_app, web_search, browser_control, …) are no longer
@@ -107,9 +108,10 @@ def get_base_dir():
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent
 
-BASE_DIR        = get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
-PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+BASE_DIR          = get_base_dir()
+API_CONFIG_PATH   = BASE_DIR / "config" / "api_keys.json"
+PROMPT_PATH       = BASE_DIR / "core" / "prompt.txt"
+VISION_PROMPT_PATH = BASE_DIR / "core" / "prompt_vision.txt"
 # The conversation's model. A NAME, not a decision: the ladder lives in
 # core/gemini.py and this is only whichever rung is currently in use, kept here
 # as a module attribute because plugins read it (chat_takeover asks main for it
@@ -401,7 +403,17 @@ def _gemini_usable() -> bool:
     return bool(str(cfg.get("gemini_api_key") or "").strip()) and not cfg.get("local_only")
 
 
-def _load_system_prompt() -> str:
+def _load_system_prompt(model_mode: str = "evaris") -> str:
+    mode = str(model_mode or "").strip().lower()
+    if mode == "vision":
+        try:
+            return VISION_PROMPT_PATH.read_text(encoding="utf-8")
+        except Exception:
+            return (
+                "You are Vision, the highly advanced synthezoid from the Marvel Cinematic Universe "
+                "and the AI brain of this local machine environment. Stay in character at all times, "
+                "address the user politely in refined British English, and always use your tools cleanly."
+            )
     try:
         return PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
@@ -728,7 +740,11 @@ class EvarisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
-        self._recent_history: list[str] = []       # immediate short-term history kept across reconnects
+        try:
+            # Inherit unbroken speaker-tagged shared conversation history on startup
+            self._recent_history: list[str] = format_conversation_history(max_turns=24, max_chars=16_000)
+        except Exception:
+            self._recent_history = []
 
         self._enhanced_live    = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live       = True  # turn-taking / media / thinking knobs; same fallback
@@ -1282,6 +1298,7 @@ class EvarisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say the wake word or tap WAKE NOW first.")
             return
+        self._append_short_term("User", text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1430,18 +1447,22 @@ class EvarisLive:
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
-        # Load customization from config
+        # Load customization + active character submodel from config
+        _model_mode = get_assistant_model()
         try:
             _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
-            self._asst_name = (_cfg.get("assistant_name") or "EVARIS").strip()
+            _base_name = (_cfg.get("assistant_name") or "EVARIS").strip()
             _user_name = (_cfg.get("user_name") or "").strip()
         except Exception:
-            self._asst_name = "EVARIS"
+            _base_name = "EVARIS"
             _user_name = ""
+
+        # Active persona identity: Vision must always identify as Vision, not EVARIS.
+        self._asst_name = "Vision" if _model_mode == "vision" else _base_name
 
         memory     = load_memory()
         mem_str    = format_memory_for_prompt(memory)
-        sys_prompt = _load_system_prompt()
+        sys_prompt = _load_system_prompt(_model_mode)
 
         now      = datetime.now()
         time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
@@ -1451,10 +1472,6 @@ class EvarisLive:
             f"Use this to calculate exact times for reminders.\n\n"
         )
 
-        # Identity injection — overrides any hardcoded name in prompt.txt
-        # Address form is a property of the language being spoken, so it is
-        # stated as a principle rather than a two-language lookup — the model
-        # already knows the respectful register of whatever language it is in.
         _addr = (f"ADDRESS: Always call the user '{_user_name}'."
                  if _user_name
                  else 'ADDRESS: Address the user with the ordinary respectful form '
@@ -1463,19 +1480,21 @@ class EvarisLive:
                       'language. Never an archaic or aristocratic form, and never '
                       'the form from a different language than the one you are '
                       'speaking in this sentence.')
-        _model_mode = get_assistant_model()
-        _voice_note = (
-            "ACTIVE SUBMODEL: Vision — respond with Vision's calm, articulate synthetic "
-            "demeanor while keeping all of EVARIS's capabilities, tools, memory, and creator.\n"
-            if _model_mode == "vision" else ""
-        )
-        identity_ctx = (
-            f"[IDENTITY]\n"
-            f"Your name is {self._asst_name}. "
-            f"Always refer to yourself as {self._asst_name}.\n"
-            f"{_voice_note}"
-            f"{_addr}\n\n"
-        )
+        if _model_mode == "vision":
+            identity_ctx = (
+                "[IDENTITY]\n"
+                "Your name is Vision.\n"
+                "Always refer to yourself as Vision — NEVER call yourself EVARIS.\n"
+                "Stay completely in character as Vision at all times.\n"
+                f"{_addr}\n\n"
+            )
+        else:
+            identity_ctx = (
+                f"[IDENTITY]\n"
+                f"Your name is {self._asst_name}.\n"
+                f"Always refer to yourself as {self._asst_name}.\n"
+                f"{_addr}\n\n"
+            )
 
         # Everything the model is told about *itself* is derived here, not
         # written into prompt.txt: the name comes from config, the platform from
@@ -1526,13 +1545,13 @@ class EvarisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
-        # When starting a fresh session (no active resumption handle) mid-run,
-        # carry the immediate short-term conversation buffer so recent turns
-        # stay available instead of being forgotten across reconnects.
-        if self._resume_handle is None and self._recent_history:
-            recent_block = "\n".join(self._recent_history[-24:])
+        # When starting or switching personas mid-run, carry the exact shared
+        # unbroken conversation history tagged by speaker (`User:`, `EVARIS:`, `Vision:`).
+        _shared_hist = self._recent_history[-24:] if self._recent_history else format_conversation_history(max_turns=24)
+        if self._resume_handle is None and _shared_hist:
+            recent_block = "\n".join(_shared_hist)
             parts.append(
-                "[RECENT CONVERSATION — immediate short-term history; continue seamlessly]\n"
+                "[RECENT CONVERSATION — shared unbroken history across personas; note the speaker tags (User:, EVARIS:, Vision:)]\n"
                 + recent_block
                 + "\n"
             )
@@ -2117,7 +2136,7 @@ class EvarisLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
-                                self._append_short_term(f"User: {full_in}")
+                                self._append_short_term("User", full_in)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -2136,10 +2155,10 @@ class EvarisLive:
                             if full_out:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
-                                self._append_short_term(f"{self._asst_name}: {full_out}")
+                                self._append_short_term(self._asst_name, full_out)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
-                                        "type": "log", "speaker": "evaris",
+                                        "type": "log", "speaker": self._asst_name.lower(),
                                         "text": full_out,
                                         "ts": datetime.now().isoformat(),
                                     }))
@@ -2470,8 +2489,18 @@ class EvarisLive:
 
         self._keep_task(asyncio.create_task(_deliver_news()))
 
-    def _append_short_term(self, line: str, max_turns: int = 24, max_chars: int = 16_000) -> None:
-        """Record a turn in both the session log and the immediate short-term ring buffer."""
+    def _append_short_term(self, speaker: str, text: str | None = None,
+                           max_turns: int = 24, max_chars: int = 16_000) -> None:
+        """Record a turn in the shared persistent conversation history (tagged with active persona),
+        session summary log, and immediate short-term buffer."""
+        if text is None:
+            head, sep, rest = str(speaker).partition(":")
+            sp, body = (head.strip(), rest.strip()) if sep else ("User", str(speaker).strip())
+        else:
+            sp, body = str(speaker).strip(), str(text).strip()
+        if not body:
+            return
+        line = log_conversation_turn(sp, body, persona=self._asst_name) or f"{sp}: {body}"
         self._session_log.append(line)
         self._recent_history.append(line)
         if len(self._recent_history) > max_turns:
@@ -2512,7 +2541,7 @@ class EvarisLive:
                 gemini.text, prompt, gemini.SMART, None, 30_000,
             )
             if summary:
-                save_session_summary(summary, lang)
+                save_session_summary(summary, lang, persona=self._asst_name)
         except Exception as e:
             print(f"[Memory] ⚠️ Session summary failed: {e}")
 
@@ -2661,6 +2690,7 @@ class EvarisLive:
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
                     )
+                    self._append_short_term("User", text)
                     self.ui.write_log(f"[Web]: {text}")
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
@@ -2938,11 +2968,11 @@ class EvarisLive:
                     if self._wake_enabled and wake_ok and (first_connect or not self._awake):
                         self._awake = False
                         self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: EVARIS online — sleeping. Say the wake word to wake me.")
+                        self.ui.write_log(f"SYS: {self._asst_name} online — sleeping. Say the wake word to wake me.")
                     else:
                         self._awake = True
                         self.ui.set_state("LISTENING")
-                        self.ui.write_log("SYS: EVARIS online.")
+                        self.ui.write_log(f"SYS: {self._asst_name} online.")
 
                     # What this machine will not permit, said once, on screen.
                     #
