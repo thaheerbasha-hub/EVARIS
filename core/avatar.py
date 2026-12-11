@@ -592,8 +592,6 @@ class HoloAvatar:
         self._vv = None
         self._gl_vision = None
         self.SPAN = self._hologram_span
-        if self.vision:
-            self.set_vision_mode(True)
 
         self._lut_cache: list = []
         self._lut_key = None
@@ -602,24 +600,6 @@ class HoloAvatar:
 
         n = self._v0.shape[0]
         self._v = np.empty((n, 3), dtype=np.float32)
-
-    def set_vision_mode(self, enabled: bool) -> None:
-        """Switch instantaneously between the original EVARIS hologram face and
-        the 4K photorealistic Vision 3D face."""
-        want = bool(enabled)
-        self.vision = want
-        if want:
-            if self._vision_assets is None:
-                self._vision_assets = _get_vision_assets()
-            if self._vision_assets is not None:
-                sp = self._vision_assets["span"]
-                self.SPAN = float(sp[0] - sp[1])
-                if self._vv is None:
-                    self._vv = np.empty_like(self._vision_assets["verts"])
-                if self._gl_vision is None and _HAS_GL:
-                    self._gl_vision = _VisionGLRenderer(self._vision_assets)
-                return
-        self.SPAN = self._hologram_span
 
         self._t = 0.0
         self._sway = 0.0           # integrated sway phase — see step()
@@ -668,6 +648,27 @@ class HoloAvatar:
         self._v_wide = 0.0
         self._wide = 0.0           # smoothed lip spread, -1 round .. +1 spread
         self._v_peak = 0.18        # running estimate of this voice's loud level
+
+        if self.vision:
+            self.set_vision_mode(True)
+
+    def set_vision_mode(self, enabled: bool) -> None:
+        """Switch instantaneously between the original EVARIS hologram face and
+        the 4K photorealistic Vision 3D face."""
+        want = bool(enabled)
+        self.vision = want
+        if want:
+            if self._vision_assets is None:
+                self._vision_assets = _get_vision_assets()
+            if self._vision_assets is not None:
+                sp = self._vision_assets["span"]
+                self.SPAN = float(sp[0] - sp[1])
+                if self._vv is None:
+                    self._vv = np.empty_like(self._vision_assets["verts"])
+                if self._gl_vision is None and _HAS_GL:
+                    self._gl_vision = _VisionGLRenderer(self._vision_assets)
+                return
+        self.SPAN = self._hologram_span
 
     # ── animation ───────────────────────────────────────────────────────────
 
