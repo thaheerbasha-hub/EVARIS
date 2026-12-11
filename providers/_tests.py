@@ -1074,6 +1074,44 @@ def test_panel_settings_survive():
             cfg_file.unlink(missing_ok=True)
 
 
+def test_short_term_history_retention():
+    print("\n[20] Immediate short-term history is preserved across trimming")
+    from providers.engine_pipeline import PipelineEngine, _DEFAULT_HISTORY_CHARS
+
+    check("default history budget increased >= 96k chars",
+          _DEFAULT_HISTORY_CHARS >= 96_000, f"got {_DEFAULT_HISTORY_CHARS}")
+
+    eng = PipelineEngine(FakeLLM([]), history_chars=600, min_recent_turns=4)
+    # 8 user turns where turn 4 has a bulky tool exchange that exceeds 600 chars
+    eng._history = [
+        {"role": "user", "content": "old turn 1"},
+        {"role": "assistant", "content": "old reply 1"},
+        {"role": "user", "content": "old turn 2"},
+        {"role": "assistant", "content": "old reply 2"},
+        {"role": "user", "content": "turn 3"},
+        {"role": "assistant", "content": "reply 3"},
+        {"role": "user", "content": "turn 4"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "X" * 900},
+        {"role": "assistant", "content": "reply 4"},
+        {"role": "user", "content": "turn 5"},
+        {"role": "assistant", "content": "reply 5"},
+        {"role": "user", "content": "turn 6"},
+        {"role": "assistant", "content": "reply 6"},
+        {"role": "user", "content": "turn 7"},
+        {"role": "assistant", "content": "reply 7"},
+    ]
+    kept = eng._trimmed()
+    user_msgs = [m["content"] for m in kept if m.get("role") == "user"]
+    check("keeps at least min_recent_turns (4) recent user turns",
+          user_msgs == ["turn 4", "turn 5", "turn 6", "turn 7"],
+          f"got {user_msgs}")
+    check("trimmed history starts cleanly on a user turn",
+          bool(kept) and kept[0].get("role") == "user",
+          f"first role: {kept[0].get('role') if kept else None}")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 async def main() -> int:
     print("providers self-test")
@@ -1096,6 +1134,7 @@ async def main() -> int:
     test_voice_folder_is_writable()
     test_a_chosen_voice_downloads_itself()
     test_panel_settings_survive()
+    test_short_term_history_retention()
 
     print(f"\n{'=' * 56}")
     print(f"{_ok} passed, {_fail} failed")

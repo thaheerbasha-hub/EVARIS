@@ -727,9 +727,11 @@ class EvarisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
+        self._recent_history: list[str] = []       # immediate short-term history kept across reconnects
 
-        self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
-        self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
+        self._enhanced_live    = True  # proactive audio; auto-disabled if the server rejects it
+        self._tuned_live       = True  # turn-taking / media / thinking knobs; same fallback
+        self._compression_tuned = True # explicit SlidingWindow trigger/target tokens; same fallback
 
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
@@ -1066,7 +1068,7 @@ class EvarisLive:
         try:
             memory       = await asyncio.to_thread(load_memory)
             monitors     = await asyncio.to_thread(list_monitors)
-            recent_turns = self._session_log[-8:] if self._session_log else []
+            recent_turns = self._recent_history[-16:] if self._recent_history else self._session_log[-16:]
             prompt = self._proactive.build_prompt(
                 memory       = memory,
                 monitors     = monitors or None,
@@ -1516,6 +1518,16 @@ class EvarisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
+        # When starting a fresh session (no active resumption handle) mid-run,
+        # carry the immediate short-term conversation buffer so recent turns
+        # stay available instead of being forgotten across reconnects.
+        if self._resume_handle is None and self._recent_history:
+            recent_block = "\n".join(self._recent_history[-24:])
+            parts.append(
+                "[RECENT CONVERSATION — immediate short-term history; continue seamlessly]\n"
+                + recent_block
+                + "\n"
+            )
         parts.append(sys_prompt)
 
         cfg = dict(
@@ -1542,9 +1554,18 @@ class EvarisLive:
                 handle=self._resume_handle
             ),
             # Sliding-window compression: session never dies from a full context
-            # window — EVARIS can stay in one conversation for hours
-            context_window_compression=types.ContextWindowCompressionConfig(
-                sliding_window=types.SlidingWindow(),
+            # window — EVARIS can stay in one conversation for hours.
+            # Explicit high trigger/target token thresholds prevent premature
+            # compression and keep the most recent 80k tokens intact.
+            context_window_compression=(
+                types.ContextWindowCompressionConfig(
+                    trigger_tokens=100_000,
+                    sliding_window=types.SlidingWindow(target_tokens=80_000),
+                )
+                if self._compression_tuned
+                else types.ContextWindowCompressionConfig(
+                    sliding_window=types.SlidingWindow(),
+                )
             ),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
@@ -2088,7 +2109,7 @@ class EvarisLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
-                                self._session_log.append(f"User: {full_in}")
+                                self._append_short_term(f"User: {full_in}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -2107,7 +2128,7 @@ class EvarisLive:
                             if full_out:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
-                                self._session_log.append(f"{self._asst_name}: {full_out}")
+                                self._append_short_term(f"{self._asst_name}: {full_out}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "evaris",
@@ -2441,6 +2462,22 @@ class EvarisLive:
 
         self._keep_task(asyncio.create_task(_deliver_news()))
 
+    def _append_short_term(self, line: str, max_turns: int = 24, max_chars: int = 16_000) -> None:
+        """Record a turn in both the session log and the immediate short-term ring buffer."""
+        self._session_log.append(line)
+        self._recent_history.append(line)
+        if len(self._recent_history) > max_turns:
+            self._recent_history = self._recent_history[-max_turns:]
+        total = 0
+        cut = 0
+        for i in range(len(self._recent_history) - 1, -1, -1):
+            total += len(self._recent_history[i])
+            if total > max_chars and (len(self._recent_history) - i) > 6:
+                cut = i + 1
+                break
+        if cut:
+            self._recent_history = self._recent_history[cut:]
+
     # ── Session memory ──────────────────────────────────────────────────────────
 
     async def _save_session_summary(self) -> None:
@@ -2448,7 +2485,7 @@ class EvarisLive:
         log = self._session_log
         if len(log) < 3:          # need at least one exchange to be worth saving
             return
-        self._session_log = []    # reset immediately so the next session starts clean
+        self._session_log = []    # reset summary log; _recent_history stays intact
 
         memory = load_memory()
         lang_entry = memory.get("identity", {}).get("language", {})
@@ -2553,7 +2590,7 @@ class EvarisLive:
             try:
                 memory       = await asyncio.to_thread(load_memory)
                 monitors     = await asyncio.to_thread(list_monitors)
-                recent_turns = self._session_log[-8:] if self._session_log else []
+                recent_turns = self._recent_history[-16:] if self._recent_history else self._session_log[-16:]
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
                     monitors     = monitors or None,
@@ -3014,6 +3051,17 @@ class EvarisLive:
                         await asyncio.sleep(self._conn_backoff)
                     continue
 
+                if self._compression_tuned and (
+                    "INVALID_ARGUMENT" in err_str
+                    or "trigger_tokens" in err_str.lower()
+                    or "target_tokens" in err_str.lower()
+                    or "sliding_window" in err_str.lower()
+                    or "context_window_compression" in err_str.lower()
+                ):
+                    self._compression_tuned = False
+                    print("[EVARIS] Context compression tuning rejected — reconnecting with default window.")
+                    continue
+
                 # Turn-taking / media / thinking knobs rejected by the server
                 # (preview API drift) — drop them first, because they are the
                 # newest fields and the cheapest to lose. Proactive audio is
@@ -3071,8 +3119,9 @@ class EvarisLive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
-                # Only save if there was a real conversation (≥3 turns)
-                if len(self._session_log) >= 3:
+                # Keep _recent_history intact across transient reconnects; only
+                # summarize _session_log when a non-resumable disconnect occurs.
+                if len(self._session_log) >= 3 and self._resume_handle is None:
                     self._keep_task(asyncio.create_task(self._save_session_summary()))
 
             self.set_speaking(False)

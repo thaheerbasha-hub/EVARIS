@@ -863,11 +863,16 @@ class CloudState:
     def history(self, conv: str) -> list:
         return list(self._history.read().get(conv, []))
 
-    def save_history(self, conv: str, turns: list, keep_chars: int = 30_000) -> None:
-        total, cut = 0, 0
+    def save_history(self, conv: str, turns: list, keep_chars: int = 96_000,
+                     min_recent_turns: int = 6) -> None:
+        total, user_turns, cut = 0, 0, 0
+        hard_cap = max(keep_chars * 2, keep_chars + 32_000)
         for i in range(len(turns) - 1, -1, -1):
-            total += len(json.dumps(turns[i], ensure_ascii=False))
-            if total > keep_chars:
+            entry = turns[i]
+            total += len(json.dumps(entry, ensure_ascii=False))
+            if entry.get("role") == "user":
+                user_turns += 1
+            if (total > keep_chars and user_turns > min_recent_turns) or (total > hard_cap and user_turns > 1):
                 cut = i + 1
                 break
         # Never keep a tool result whose call was cut away.

@@ -61,7 +61,8 @@ from .base import DEFAULT_CAPS, FunctionCall, Msg
 # would still be an estimate for every model but one. Four characters per token
 # is close enough for a budget whose only job is to stay well inside a context
 # window.
-_DEFAULT_HISTORY_CHARS = 24_000
+_DEFAULT_HISTORY_CHARS = 96_000
+_DEFAULT_MIN_RECENT_TURNS = 6
 
 # ── Finding the end of a turn ────────────────────────────────────────────────
 # Gemini Live decides this on the server: it hears the user stop and closes the
@@ -107,12 +108,14 @@ class PipelineEngine:
     """STT -> LLM -> TTS, wearing the Live session's interface."""
 
     def __init__(self, llm, stt=None, tts=None, *, config=None,
-                 log=None, history_chars: int = _DEFAULT_HISTORY_CHARS):
+                 log=None, history_chars: int = _DEFAULT_HISTORY_CHARS,
+                 min_recent_turns: int = _DEFAULT_MIN_RECENT_TURNS):
         self._llm = llm
         self._stt = stt
         self._tts = tts
         self._log = log or (lambda m: None)
         self._history_chars = history_chars
+        self._min_recent_turns = max(0, int(min_recent_turns))
 
         self.caps = dict(DEFAULT_CAPS)
         llm_caps = getattr(llm, "caps", {}) or {}
@@ -224,21 +227,32 @@ class PipelineEngine:
         return msgs + self._trimmed()
 
     def _trimmed(self) -> list[dict]:
-        """The tail of the conversation that fits the budget.
+        """The tail of the conversation that fits the budget, while guaranteeing
+        the most recent `min_recent_turns` user exchanges stay available.
 
-        Trimmed from the front, and never through the middle of an exchange: a
-        tool result whose call has been trimmed away is an orphan that several
-        servers reject outright, and a model that keeps the result without the
-        request reads it as something the user said.
+        Trimmed from the front, and always aligned to a clean `user` turn start
+        (never through the middle of a tool-call/result exchange: a tool result
+        whose call was trimmed away is an orphan that servers reject outright).
         """
-        total, cut = 0, 0
+        total, user_turns, cut = 0, 0, 0
+        hard_cap = max(self._history_chars * 2, self._history_chars + 32_000)
         for i in range(len(self._history) - 1, -1, -1):
-            total += len(json.dumps(self._history[i], ensure_ascii=False))
-            if total > self._history_chars:
+            entry = self._history[i]
+            total += len(json.dumps(entry, ensure_ascii=False))
+            if entry.get("role") == "user":
+                user_turns += 1
+            over_soft = total > self._history_chars and user_turns > self._min_recent_turns
+            over_hard = total > hard_cap and user_turns > 1
+            if over_soft or over_hard:
                 cut = i + 1
                 break
-        while cut < len(self._history) and self._history[cut].get("role") == "tool":
-            cut += 1
+        if cut > 0:
+            if any(m.get("role") == "user" for m in self._history[cut:]):
+                while cut < len(self._history) and self._history[cut].get("role") != "user":
+                    cut += 1
+            else:
+                while cut < len(self._history) and self._history[cut].get("role") == "tool":
+                    cut += 1
         return self._history[cut:]
 
     # ── the four methods main.py calls ───────────────────────────────────────
