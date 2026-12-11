@@ -80,8 +80,10 @@ class HudCanvas(QWidget):
         # settings toggle; the avatar object is kept either way so switching
         # back is instant and costs no reload.
         try:
-            from memory.config_manager import get_hud_style
+            from memory.config_manager import get_hud_style, get_assistant_model
             self.hud_style = get_hud_style()
+            if self._avatar is not None:
+                self._avatar.set_vision_mode(get_assistant_model() == "vision")
         except Exception:
             self.hud_style = "face"
         self._core_phase = 0.0
@@ -126,6 +128,14 @@ class HudCanvas(QWidget):
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._tmr.start(16)
+
+    def set_assistant_model(self, model: str) -> None:
+        """Switch displayed character model ('evaris' | 'vision') and repaint."""
+        is_vision = str(model or "").strip().lower() == "vision"
+        self.hud_style = "face"
+        if self._avatar is not None:
+            self._avatar.set_vision_mode(is_vision)
+        self.update()
 
     def glance(self, dx: float, dy: float, hold: float = 1.1) -> None:
         """Ask the avatar to look somewhere for a moment (see HoloAvatar.glance)."""

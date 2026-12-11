@@ -81,7 +81,8 @@ from actions.background_monitor import (
 )
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
-    get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
+    get_active_voice, get_assistant_model, get_brief_enabled,
+    get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
@@ -1462,10 +1463,17 @@ class EvarisLive:
                       'language. Never an archaic or aristocratic form, and never '
                       'the form from a different language than the one you are '
                       'speaking in this sentence.')
+        _model_mode = get_assistant_model()
+        _voice_note = (
+            "ACTIVE SUBMODEL: Vision — respond with Vision's calm, articulate synthetic "
+            "demeanor while keeping all of EVARIS's capabilities, tools, memory, and creator.\n"
+            if _model_mode == "vision" else ""
+        )
         identity_ctx = (
             f"[IDENTITY]\n"
             f"Your name is {self._asst_name}. "
             f"Always refer to yourself as {self._asst_name}.\n"
+            f"{_voice_note}"
             f"{_addr}\n\n"
         )
 
@@ -1570,7 +1578,7 @@ class EvarisLive:
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=get_voice()
+                        voice_name=get_active_voice()
                     )
                 )
             ),

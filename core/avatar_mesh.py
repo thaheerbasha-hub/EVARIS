@@ -320,7 +320,7 @@ def _subdivide_once(verts: np.ndarray, faces: np.ndarray,
     return smoothed, out_f, out_w, out_fg, out_neck
 
 
-def build_head() -> dict:
+def build_head(subdivide: bool = False) -> dict:
     """Assemble the full head. Called once; `get_head_mesh()` caches the result."""
     verts, faces = _load_obj(_OBJ)
     _check_landmarks(verts)
@@ -378,15 +378,20 @@ def build_head() -> dict:
     # Neck and head interpenetrate, and a painter's-algorithm sort by triangle
     # depth interleaves them into a torn edge. Grouping fixes it: the neck is
     # always behind the head where they overlap, so draw every neck facet first.
-    verts, faces, (jaw, brow, lips, fade), face_group, is_neck_v = _subdivide_once(
-        verts, faces, [jaw, brow, lips, fade], n_face, n_head
-    )
-
-    # Recompute smooth outward normals on the subdivided mesh.
-    outward = verts - np.array([0.0, verts[:n_head, 1].mean(), 0.0])
-    outward[is_neck_v] = verts[is_neck_v] - np.array([0.0, 0.0, _NECK_Z * scale])
-    outward[is_neck_v, 1] = 0.0
-    normals = _vertex_normals(verts, faces, outward)
+    if subdivide:
+        verts, faces, (jaw, brow, lips, fade), face_group, is_neck_v = _subdivide_once(
+            verts, faces, [jaw, brow, lips, fade], n_face, n_head
+        )
+        # Recompute smooth outward normals on the subdivided mesh.
+        outward = verts - np.array([0.0, verts[:n_head, 1].mean(), 0.0])
+        outward[is_neck_v] = verts[is_neck_v] - np.array([0.0, 0.0, _NECK_Z * scale])
+        outward[is_neck_v, 1] = 0.0
+        normals = _vertex_normals(verts, faces, outward)
+    else:
+        face_group = ((faces[:, 0] < n_head)
+                      | (faces[:, 1] < n_head)
+                      | (faces[:, 2] < n_head)).astype(np.float32)
+        is_neck_v = np.arange(len(verts)) >= n_head
 
     # Vision material map per triangle (0 = crimson skin, 1 = metallic slate-teal armor).
     tri_c = verts[faces].mean(axis=1)
@@ -428,12 +433,12 @@ def build_head() -> dict:
     }
 
 
-_CACHE: dict | None = None
+_CACHE: dict[bool, dict] = {}
 
 
-def get_head_mesh() -> dict:
+def get_head_mesh(subdivide: bool = False) -> dict:
     """Process-wide cached mesh — every HudCanvas shares the same arrays."""
-    global _CACHE
-    if _CACHE is None:
-        _CACHE = build_head()
-    return _CACHE
+    key = bool(subdivide)
+    if key not in _CACHE:
+        _CACHE[key] = build_head(subdivide=key)
+    return _CACHE[key]

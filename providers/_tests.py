@@ -61,7 +61,6 @@ def section(title: str) -> None:
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Mocks
-# ─────────────────────────────────────────────────────────────────────────────
 class _MockServer(BaseHTTPRequestHandler):
     """An OpenAI-compatible endpoint, including the awkward parts: tool calls
     that arrive in fragments across two frames, and two of them interleaved."""
@@ -1112,6 +1111,66 @@ def test_short_term_history_retention():
           f"first role: {kept[0].get('role') if kept else None}")
 
 
+def test_character_models_and_voice_routing():
+    print("\n[21] Character model toggle (EVARIS <-> Vision) and core voice routing")
+    from PyQt6.QtWidgets import QApplication
+    from memory.config_manager import (
+        VISION_VOICE, get_active_voice, get_assistant_model, get_voice,
+        load_api_keys, save_assistant_model, save_voice,
+    )
+    from gui.hud import HudCanvas
+    from gui.overlays import CustomizeOverlay
+
+    app = QApplication.instance() or QApplication([])
+    prev = load_api_keys()
+    prev_model = prev.get("assistant_model")
+    prev_voice = prev.get("voice_name")
+    try:
+        save_voice("Puck")
+        save_assistant_model("evaris")
+        check("EVARIS active voice uses selected EVARIS voice",
+              get_assistant_model() == "evaris" and get_active_voice() == "Puck",
+              f"model={get_assistant_model()} voice={get_active_voice()}")
+
+        hud = HudCanvas("")
+        check("HudCanvas boots with classic hologram face for EVARIS",
+              hud._avatar is not None and not hud._avatar.vision)
+
+        seen = []
+        ov = CustomizeOverlay(voice="Puck", initial_tab="models", active_model="evaris")
+        ov.model_switched.connect(seen.append)
+        check("Models tab starts active when opened via initial_tab='models'",
+              ov._stack.currentIndex() == 0)
+
+        # Switch to Vision via Models toggle
+        ov._pick_model("vision")
+        save_assistant_model("vision")
+        hud.set_assistant_model("vision")
+        check("Model switch emitted 'vision'", seen == ["vision"])
+        check("Vision active voice routes to Orus",
+              get_active_voice() == VISION_VOICE, get_active_voice())
+        check("HudCanvas switches immediately to Vision 3D face",
+              hud._avatar.vision is True)
+
+        # Toggle back to EVARIS -> preserves EVARIS's Puck voice & classic hologram face
+        ov._toggle_model()
+        save_assistant_model("evaris")
+        hud.set_assistant_model("evaris")
+        check("Toggling back emitted 'evaris'", seen == ["vision", "evaris"])
+        check("EVARIS restores saved voice Puck",
+              get_active_voice() == "Puck", get_active_voice())
+        check("HudCanvas switches immediately back to original hologram face",
+              hud._avatar.vision is False)
+    finally:
+        if prev_voice:
+            save_voice(prev_voice)
+        if prev_model:
+            save_assistant_model(prev_model)
+        else:
+            from memory.config_manager import DEFAULT_ASSISTANT_MODEL
+            save_assistant_model(DEFAULT_ASSISTANT_MODEL)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 async def main() -> int:
     print("providers self-test")
@@ -1135,6 +1194,7 @@ async def main() -> int:
     test_a_chosen_voice_downloads_itself()
     test_panel_settings_survive()
     test_short_term_history_retention()
+    test_character_models_and_voice_routing()
 
     print(f"\n{'=' * 56}")
     print(f"{_ok} passed, {_fail} failed")

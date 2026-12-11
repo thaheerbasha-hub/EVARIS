@@ -141,23 +141,51 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
     _write_config(data)
 
 
-# ── Assistant voice ──────────────────────────────────────────────────────────
+# ── Assistant voice & character models ──────────────────────────────────────
 # Gemini Live prebuilt voices. Names are proper nouns — identical in every
 # language, so this list is safe to show verbatim in any locale.
 AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede"]
 DEFAULT_VOICE    = "Charon"
 
+ASSISTANT_MODELS        = ("evaris", "vision")
+DEFAULT_ASSISTANT_MODEL = "evaris"
+VISION_VOICE            = "Orus"
+
+
+def get_assistant_model() -> str:
+    """Return the selected character submodel ('evaris' or 'vision')."""
+    v = str(load_api_keys().get("assistant_model", DEFAULT_ASSISTANT_MODEL) or "").strip().lower()
+    return v if v in ASSISTANT_MODELS else DEFAULT_ASSISTANT_MODEL
+
+
+@_locked
+def save_assistant_model(model: str) -> None:
+    """Persist the selected character submodel ('evaris' or 'vision')."""
+    ensure_config_dir()
+    data = _read_for_write()
+    m = str(model or "").strip().lower()
+    data["assistant_model"] = m if m in ASSISTANT_MODELS else DEFAULT_ASSISTANT_MODEL
+    _write_config(data)
+
 
 def get_voice() -> str:
-    """Return the configured Live voice, falling back to the default if unset
+    """Return EVARIS's configured Live voice, falling back to the default if unset
     or if the stored value is not a voice we recognise."""
     v = load_api_keys().get("voice_name", DEFAULT_VOICE) or DEFAULT_VOICE
     return v if v in AVAILABLE_VOICES else DEFAULT_VOICE
 
 
+def get_active_voice() -> str:
+    """Core voice routing: return Vision's dedicated voice when Vision is active,
+    otherwise return EVARIS's chosen voice."""
+    if get_assistant_model() == "vision":
+        return VISION_VOICE
+    return get_voice()
+
+
 @_locked
 def save_voice(voice_name: str) -> None:
-    """Persist the chosen Live voice. Unknown names collapse to the default so a
+    """Persist EVARIS's chosen Live voice. Unknown names collapse to the default so a
     bad value can never reach the API and break the session."""
     ensure_config_dir()
     data = _read_for_write()

@@ -536,10 +536,18 @@ class HoloAvatar:
     # see-through glass wireframe. `vision` renders EVARIS's crimson & metallic
     # synthetic head silhouette with cybernetic seams and the forehead Mind Stone.
     shaded = True
-    vision = True
+    vision = False
 
-    def __init__(self) -> None:
-        mesh = get_head_mesh()
+    def __init__(self, vision_mode: bool | None = None) -> None:
+        if vision_mode is None:
+            try:
+                from memory.config_manager import get_assistant_model
+                vision_mode = (get_assistant_model() == "vision")
+            except Exception:
+                vision_mode = self.vision
+        self.vision = bool(vision_mode)
+
+        mesh = get_head_mesh(subdivide=False)
         self._v0 = mesh["verts"]
         self._n0 = mesh["normals"]
         self._jaw = mesh["jaw"]
@@ -578,18 +586,14 @@ class HoloAvatar:
         lips_in = mesh["landmarks"]["lips_in"]
         self._lip_up = np.concatenate([lips_in[10:], lips_in[:1]])
 
-        # Crown (+1.0) down to the bottom of the collarbone bust, in head-half-heights.
-        # Callers size the head to the room they have with this.
-        self._vision_assets = _get_vision_assets() if self.vision else None
-        if self._vision_assets is not None:
-            sp = self._vision_assets["span"]
-            self.SPAN = float(sp[0] - sp[1])
-            self._vv = np.empty_like(self._vision_assets["verts"])
-            self._gl_vision = _VisionGLRenderer(self._vision_assets) if _HAS_GL else None
-        else:
-            self.SPAN = mesh["span"][0] - mesh["span"][1]
-            self._vv = None
-            self._gl_vision = None
+        # Crown (+1.0) down to the bottom of the neck / collarbone bust.
+        self._hologram_span = float(mesh["span"][0] - mesh["span"][1])
+        self._vision_assets = None
+        self._vv = None
+        self._gl_vision = None
+        self.SPAN = self._hologram_span
+        if self.vision:
+            self.set_vision_mode(True)
 
         self._lut_cache: list = []
         self._lut_key = None
@@ -598,6 +602,24 @@ class HoloAvatar:
 
         n = self._v0.shape[0]
         self._v = np.empty((n, 3), dtype=np.float32)
+
+    def set_vision_mode(self, enabled: bool) -> None:
+        """Switch instantaneously between the original EVARIS hologram face and
+        the 4K photorealistic Vision 3D face."""
+        want = bool(enabled)
+        self.vision = want
+        if want:
+            if self._vision_assets is None:
+                self._vision_assets = _get_vision_assets()
+            if self._vision_assets is not None:
+                sp = self._vision_assets["span"]
+                self.SPAN = float(sp[0] - sp[1])
+                if self._vv is None:
+                    self._vv = np.empty_like(self._vision_assets["verts"])
+                if self._gl_vision is None and _HAS_GL:
+                    self._gl_vision = _VisionGLRenderer(self._vision_assets)
+                return
+        self.SPAN = self._hologram_span
 
         self._t = 0.0
         self._sway = 0.0           # integrated sway phase — see step()

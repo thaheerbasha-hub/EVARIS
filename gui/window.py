@@ -1148,7 +1148,8 @@ class MainWindow(QMainWindow):
                 ow, oh,
             )
         if self._customize_overlay and self._customize_overlay.isVisible():
-            ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
+            oh = min(CustomizeOverlay._OH, max(200, cw.height() - 16))
+            ow = CustomizeOverlay._OW
             self._customize_overlay.setGeometry(
                 (cw.width()  - ow) // 2,
                 (cw.height() - oh) // 2,
@@ -1300,10 +1301,10 @@ class MainWindow(QMainWindow):
     def _refresh_identity_rows(self) -> None:
         """Engine and voice, read from config — on start and whenever they change."""
         try:
-            from memory.config_manager import get_provider_mode, get_voice
+            from memory.config_manager import get_provider_mode, get_active_voice
             mode = str(get_provider_mode() or "gemini")
             engine = "GEMINI LIVE" if mode == "gemini" else f"LOCAL {mode.upper()}"
-            voice = str(get_voice() or "--").upper()
+            voice = str(get_active_voice() or "--").upper()
         except Exception:
             engine, voice = "GEMINI LIVE", "--"
         self._engine_label = engine
@@ -1640,6 +1641,7 @@ class MainWindow(QMainWindow):
         _btn("◉  REMOTE CONTROL", self._open_remote, self._BTN_PRI)
         _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
         self._autostart_btn = _btn("◉  AUTO-START: OFF", self._toggle_autostart)
+        _btn("🎭  MODELS", self._open_models)
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
         _btn("🎧  AUDIO DEVICES", self._open_audio_devices)
         _btn("🧠  MEMORY", self._open_memory_panel)
@@ -2637,10 +2639,17 @@ class MainWindow(QMainWindow):
         self._brief_btn.setText("☀  MORNING BRIEF: ON" if enabled else "☀  MORNING BRIEF: OFF")
         self._brief_btn.setStyleSheet(btn_css("on" if enabled else "off"))
 
+    def _open_models(self):
+        self._open_settings_overlay("models")
+
     def _open_customize(self):
+        self._open_settings_overlay("customise")
+
+    def _open_settings_overlay(self, initial_tab: str = "customise"):
         cfg = _read_full_config()
         if self._customize_overlay:
             self._customize_overlay.hide()
+        from memory.config_manager import get_assistant_model
         cw = self.centralWidget()
         ov = CustomizeOverlay(
             cfg.get("assistant_name", "EVARIS") or "EVARIS",
@@ -2648,6 +2657,8 @@ class MainWindow(QMainWindow):
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
             parent=cw,
+            initial_tab=initial_tab,
+            active_model=get_assistant_model(),
         )
         ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
         oh = min(oh, cw.height() - 16)
@@ -2658,8 +2669,40 @@ class MainWindow(QMainWindow):
         )
         ov.on_preview = self._preview_ui_color
         ov.saved.connect(self._apply_name_update)
+        ov.model_switched.connect(self._on_model_switched)
+        ov.voice_switched.connect(self._on_evaris_voice_live)
         ov.show()
+        ov.raise_()
         self._customize_overlay = ov
+
+    def _on_model_switched(self, model: str):
+        """Immediately swap character face and route audio to the model's voice."""
+        from memory.config_manager import (
+            get_active_voice, save_assistant_model, save_hud_style,
+        )
+        m = "vision" if str(model or "").strip().lower() == "vision" else "evaris"
+        save_assistant_model(m)
+        save_hud_style("face")
+        try:
+            self.hud.set_assistant_model(m)
+        except Exception:
+            pass
+        self._refresh_hud_btn()
+        self._refresh_identity_rows()
+        label = "Vision (3D face)" if m == "vision" else "EVARIS (Hologram face)"
+        self._log.append_log(f"SYS: Model set — {label} · Voice: {get_active_voice()}")
+        if self.on_voice_change:
+            self.on_voice_change()
+
+    def _on_evaris_voice_live(self, voice: str):
+        """Immediately apply an EVARIS voice change from the Models tab."""
+        from memory.config_manager import get_assistant_model, get_voice, save_voice
+        if voice and voice != get_voice():
+            save_voice(voice)
+            self._refresh_identity_rows()
+            self._log.append_log(f"SYS: EVARIS voice set — {voice}")
+            if get_assistant_model() == "evaris" and self.on_voice_change:
+                self.on_voice_change()
 
     def _preview_ui_color(self, hex_color: str):
         """Live preview — paints the whole interface the new colour (does NOT write to config)."""
@@ -2686,14 +2729,14 @@ class MainWindow(QMainWindow):
                 retheme_all_widgets(old, current_palette())
                 color_changed = old["PRI"] != C.PRI
 
-        # Voice change → persist and, if it actually changed, rebuild the Live
-        # session so the new voice takes effect (it's fixed at connect time).
+        # Voice change → persist and, if it actually changed while EVARIS is active,
+        # rebuild the Live session so the new voice takes effect immediately.
         voice_changed = False
         if voice:
-            from memory.config_manager import get_voice, save_voice
+            from memory.config_manager import get_assistant_model, get_voice, save_voice
             if voice != get_voice():
                 save_voice(voice)
-                voice_changed = True
+                voice_changed = (get_assistant_model() == "evaris")
 
         try:
             from memory.config_manager import update_config

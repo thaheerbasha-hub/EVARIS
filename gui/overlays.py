@@ -281,13 +281,17 @@ class HueWheel(QWidget):
 
 
 class CustomizeOverlay(QWidget):
-    """Floating overlay — change assistant name, user name, UI colour and voice."""
+    """Floating Settings overlay with Models character toggle and Customise tab."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 400, 588
+    model_switched = pyqtSignal(str)         # 'evaris' | 'vision' (fires live on switch)
+    voice_switched = pyqtSignal(str)         # instant EVARIS voice update
+    _OW, _OH = 440, 628
 
     def __init__(self, assistant_name="EVARIS", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None,
+                 *, initial_tab: str = "customise",
+                 active_model: str | None = None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -298,7 +302,7 @@ class CustomizeOverlay(QWidget):
             }}
         """)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(22, 16, 22, 16)
         lay.setSpacing(8)
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
@@ -312,39 +316,175 @@ class CustomizeOverlay(QWidget):
                f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
                f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
 
-        lay.addWidget(_lbl("⚙  CUSTOMISE ASSISTANT", 12, True))
+        lay.addWidget(_lbl("⚙  ASSISTANT SETTINGS", 12, True))
+
+        # ── Tab Bar: MODELS | CUSTOMISE ──────────────────────────────────────
+        tab_row = QHBoxLayout(); tab_row.setSpacing(6)
+        self._tab_btns: dict[str, QPushButton] = {}
+        for tkey, tlabel in (("models", "🎭  MODELS"), ("customise", "⚙  CUSTOMISE")):
+            tb = QPushButton(tlabel)
+            tb.setCheckable(True)
+            tb.setFixedHeight(30)
+            tb.setFont(hud_font(9, QFont.Weight.Bold))
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.clicked.connect(lambda _=False, k=tkey: self.select_tab(k))
+            self._tab_btns[tkey] = tb
+            tab_row.addWidget(tb)
+        lay.addLayout(tab_row)
+
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
         lay.addWidget(sep)
 
-        lay.addWidget(_lbl("ASSISTANT NAME", 8, color=C.TEXT_DIM,
-                            align=Qt.AlignmentFlag.AlignLeft))
+        from memory.config_manager import (
+            AVAILABLE_VOICES, DEFAULT_VOICE, VISION_VOICE,
+            get_assistant_model,
+        )
+        self._sel_voice = (voice or DEFAULT_VOICE)
+        if self._sel_voice not in AVAILABLE_VOICES:
+            self._sel_voice = DEFAULT_VOICE
+        self._sel_model = (active_model or get_assistant_model() or "evaris").strip().lower()
+        if self._sel_model not in ("evaris", "vision"):
+            self._sel_model = "evaris"
+
+        self._stack = QStackedWidget()
+        self._stack.setStyleSheet("background: transparent;")
+        lay.addWidget(self._stack, 1)
+
+        # ═════════════════════════════════════════════════════════════════════
+        # TAB 0: MODELS  (EVARIS ↔ Vision instant toggle + voice routing)
+        # ═════════════════════════════════════════════════════════════════════
+        p_models = QWidget()
+        p_models.setStyleSheet("background: transparent;")
+        ml = QVBoxLayout(p_models)
+        ml.setContentsMargins(0, 4, 0, 0)
+        ml.setSpacing(10)
+
+        sub = _lbl(
+            "Select character model — changes face & speaking voice immediately\n"
+            "using the same Gemini Live API key and full capabilities.",
+            8, color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft,
+        )
+        sub.setWordWrap(True)
+        ml.addWidget(sub)
+
+        self._model_cards: dict[str, QPushButton] = {}
+        self._model_badges: dict[str, QLabel] = {}
+        self._model_voice_btns: dict[str, QPushButton] = {}
+
+        # Card 1: EVARIS (Classic Hologram Face + Multi-Voice Picker)
+        ev_card = QPushButton()
+        ev_card.setCheckable(True)
+        ev_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        ev_card.setMinimumHeight(110)
+        ev_card.clicked.connect(lambda: self._pick_model("evaris"))
+        ecl = QVBoxLayout(ev_card); ecl.setContentsMargins(14, 10, 14, 10); ecl.setSpacing(4)
+        ehdr = QHBoxLayout()
+        el_title = _lbl("EVARIS  ·  ORIGINAL HOLOGRAM", 10, True, C.PRI, Qt.AlignmentFlag.AlignLeft)
+        ebadge = _lbl("ACTIVE", 8, True, C.GREEN, Qt.AlignmentFlag.AlignRight)
+        ehdr.addWidget(el_title); ehdr.addStretch(); ehdr.addWidget(ebadge)
+        ecl.addLayout(ehdr)
+        edesc = _lbl(
+            "Classic geometric cyan hologram face UI\n"
+            "Voice route: selectable EVARIS voices below",
+            8, color=C.TEXT_MED, align=Qt.AlignmentFlag.AlignLeft,
+        )
+        edesc.setWordWrap(True)
+        ecl.addWidget(edesc)
+        self._model_cards["evaris"] = ev_card
+        self._model_badges["evaris"] = ebadge
+        ml.addWidget(ev_card)
+
+        ml.addWidget(_lbl("EVARIS VOICE MODEL", 8, color=C.TEXT_DIM,
+                          align=Qt.AlignmentFlag.AlignLeft))
+        mv_row = QHBoxLayout(); mv_row.setSpacing(4)
+        for _v in AVAILABLE_VOICES:
+            b = QPushButton(_v)
+            b.setCheckable(True)
+            b.setFixedHeight(28)
+            b.setFont(hud_font(8, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, name=_v: self._on_voice_pick(name, live_emit=True))
+            self._model_voice_btns[_v] = b
+            mv_row.addWidget(b)
+        ml.addLayout(mv_row)
+
+        # Card 2: VISION (4K 3D Vision Face + Dedicated Vision Voice)
+        vi_card = QPushButton()
+        vi_card.setCheckable(True)
+        vi_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        vi_card.setMinimumHeight(112)
+        vi_card.clicked.connect(lambda: self._pick_model("vision"))
+        vcl = QVBoxLayout(vi_card); vcl.setContentsMargins(14, 10, 14, 10); vcl.setSpacing(4)
+        vhdr = QHBoxLayout()
+        vl_title = _lbl("VISION  ·  4K SYNTHETIC 3D MODEL", 10, True, C.ACC, Qt.AlignmentFlag.AlignLeft)
+        vbadge = _lbl("ACTIVE", 8, True, C.GREEN, Qt.AlignmentFlag.AlignRight)
+        vhdr.addWidget(vl_title); vhdr.addStretch(); vhdr.addWidget(vbadge)
+        vcl.addLayout(vhdr)
+        vdesc = _lbl(
+            f"4K OpenGL MSAA 3D Vision head with lip-sync & head rotation\n"
+            f"Voice route: {VISION_VOICE} (Vision neural voice · Gemini Live)",
+            8, color=C.TEXT_MED, align=Qt.AlignmentFlag.AlignLeft,
+        )
+        vdesc.setWordWrap(True)
+        vcl.addWidget(vdesc)
+        self._model_cards["vision"] = vi_card
+        self._model_badges["vision"] = vbadge
+        ml.addWidget(vi_card)
+
+        self._toggle_btn = QPushButton()
+        self._toggle_btn.setFixedHeight(34)
+        self._toggle_btn.setFont(hud_font(9, QFont.Weight.Bold))
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.clicked.connect(self._toggle_model)
+        ml.addWidget(self._toggle_btn)
+
+        ml.addStretch()
+        m_done = QPushButton("DONE")
+        m_done.setFixedHeight(34)
+        m_done.setFont(hud_font(9, QFont.Weight.Bold))
+        m_done.setCursor(Qt.CursorShape.PointingHandCursor)
+        m_done.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.PRI};
+                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+            }}
+            QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
+        """)
+        m_done.clicked.connect(self.hide)
+        ml.addWidget(m_done)
+        self._stack.addWidget(p_models)
+
+        # ═════════════════════════════════════════════════════════════════════
+        # TAB 1: CUSTOMISE  (Name, User Name, Voice, UI Colour)
+        # ═════════════════════════════════════════════════════════════════════
+        p_cust = QWidget()
+        p_cust.setStyleSheet("background: transparent;")
+        cl = QVBoxLayout(p_cust)
+        cl.setContentsMargins(0, 4, 0, 0)
+        cl.setSpacing(6)
+
+        cl.addWidget(_lbl("ASSISTANT NAME", 8, color=C.TEXT_DIM,
+                          align=Qt.AlignmentFlag.AlignLeft))
         self._name_input = QLineEdit(assistant_name)
         self._name_input.setFont(hud_font(10))
-        self._name_input.setFixedHeight(32)
+        self._name_input.setFixedHeight(30)
         self._name_input.setStyleSheet(_fs)
-        lay.addWidget(self._name_input)
+        cl.addWidget(self._name_input)
 
-        lay.addSpacing(4)
-        lay.addWidget(_lbl("YOUR NAME  (leave blank for default sir / efendim)", 8,
-                            color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        cl.addSpacing(2)
+        cl.addWidget(_lbl("YOUR NAME  (leave blank for default sir / efendim)", 8,
+                          color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
         self._user_input = QLineEdit(user_name)
         self._user_input.setPlaceholderText("e.g.  Tony   (leave blank for auto)")
         self._user_input.setFont(hud_font(10))
-        self._user_input.setFixedHeight(32)
+        self._user_input.setFixedHeight(30)
         self._user_input.setStyleSheet(_fs)
-        lay.addWidget(self._user_input)
+        cl.addWidget(self._user_input)
 
-        # ── Assistant voice — Gemini prebuilt voices ─────────────────────────
-        # Names are language-neutral proper nouns, so the row reads the same in
-        # every locale. Selecting one and applying rebuilds the Live session.
-        from memory.config_manager import AVAILABLE_VOICES, DEFAULT_VOICE
-        lay.addSpacing(4)
-        lay.addWidget(_lbl("ASSISTANT VOICE", 8, color=C.TEXT_DIM,
-                            align=Qt.AlignmentFlag.AlignLeft))
-        self._sel_voice   = (voice or DEFAULT_VOICE)
-        if self._sel_voice not in AVAILABLE_VOICES:
-            self._sel_voice = DEFAULT_VOICE
+        cl.addSpacing(2)
+        cl.addWidget(_lbl("EVARIS VOICE", 8, color=C.TEXT_DIM,
+                          align=Qt.AlignmentFlag.AlignLeft))
         self._voice_btns: dict[str, QPushButton] = {}
         voice_row = QHBoxLayout(); voice_row.setSpacing(4)
         for _v in AVAILABLE_VOICES:
@@ -353,14 +493,13 @@ class CustomizeOverlay(QWidget):
             b.setFixedHeight(28)
             b.setFont(hud_font(8, QFont.Weight.Bold))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(lambda _=False, name=_v: self._on_voice_pick(name))
+            b.clicked.connect(lambda _=False, name=_v: self._on_voice_pick(name, live_emit=False))
             self._voice_btns[_v] = b
             voice_row.addWidget(b)
-        lay.addLayout(voice_row)
-        self._refresh_voice_btns()
+        cl.addLayout(voice_row)
 
         # ── UI colour — colour wheel ─────────────────────────────────────────
-        lay.addSpacing(4)
+        cl.addSpacing(2)
         clr_hdr = QHBoxLayout()
         clr_hdr.addWidget(_lbl("UI COLOUR  —  drag the handle", 8,
                                color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
@@ -378,7 +517,7 @@ class CustomizeOverlay(QWidget):
         """)
         df_btn.clicked.connect(lambda: self._set_color(DEFAULT_UI_COLOR))
         clr_hdr.addWidget(df_btn)
-        lay.addLayout(clr_hdr)
+        cl.addLayout(clr_hdr)
 
         self._initial_color = (ui_color or DEFAULT_UI_COLOR).strip().lower()
         self._sel_color     = self._initial_color
@@ -387,7 +526,7 @@ class CustomizeOverlay(QWidget):
         self._wheel = HueWheel(self._sel_color)
         wheel_row = QHBoxLayout()
         wheel_row.addStretch(); wheel_row.addWidget(self._wheel); wheel_row.addStretch()
-        lay.addLayout(wheel_row)
+        cl.addLayout(wheel_row)
         self._wheel.hue_picked.connect(self._on_wheel_pick)
         self._wheel.hue_committed.connect(self._on_wheel_commit)
 
@@ -397,13 +536,13 @@ class CustomizeOverlay(QWidget):
         self._hex_input.setFixedHeight(28)
         self._hex_input.setStyleSheet(_fs)
         self._hex_input.textEdited.connect(self._on_hex_edited)
-        lay.addWidget(self._hex_input)
+        cl.addWidget(self._hex_input)
 
-        lay.addSpacing(6)
+        cl.addSpacing(4)
         btn_row = QHBoxLayout(); btn_row.setSpacing(8)
 
         save_btn = QPushButton("▸  APPLY CHANGES")
-        save_btn.setFixedHeight(34)
+        save_btn.setFixedHeight(32)
         save_btn.setFont(hud_font(9, QFont.Weight.Bold))
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setStyleSheet(f"""
@@ -417,7 +556,7 @@ class CustomizeOverlay(QWidget):
         btn_row.addWidget(save_btn)
 
         cancel_btn = QPushButton("CANCEL")
-        cancel_btn.setFixedHeight(34)
+        cancel_btn.setFixedHeight(32)
         cancel_btn.setFont(hud_font(9))
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setStyleSheet(f"""
@@ -429,29 +568,115 @@ class CustomizeOverlay(QWidget):
         """)
         cancel_btn.clicked.connect(self._cancel)
         btn_row.addWidget(cancel_btn)
-        lay.addLayout(btn_row)
+        cl.addLayout(btn_row)
+        self._stack.addWidget(p_cust)
 
-    # ── voice selection ──────────────────────────────────────────────────────
-    def _on_voice_pick(self, name: str):
-        self._sel_voice = name
         self._refresh_voice_btns()
+        self._refresh_model_cards()
+        self.select_tab(initial_tab)
 
-    def _refresh_voice_btns(self):
-        """Highlight the selected voice pill; dim the rest."""
-        for name, b in self._voice_btns.items():
-            on = (name == self._sel_voice)
-            b.setChecked(on)
+    # ── tabs ─────────────────────────────────────────────────────────────────
+    def select_tab(self, key: str) -> None:
+        tab = "models" if str(key or "").strip().lower() == "models" else "customise"
+        self._stack.setCurrentIndex(0 if tab == "models" else 1)
+        for k, tb in self._tab_btns.items():
+            on = (k == tab)
+            tb.setChecked(on)
             if on:
-                b.setStyleSheet(f"""
+                tb.setStyleSheet(f"""
                     QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
                         border: 1px solid {C.PRI}; border-radius: 3px; }}
                 """)
             else:
-                b.setStyleSheet(f"""
+                tb.setStyleSheet(f"""
                     QPushButton {{ background: transparent; color: {C.TEXT_MED};
                         border: 1px solid {C.BORDER}; border-radius: 3px; }}
                     QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
                 """)
+
+    # ── model switching ──────────────────────────────────────────────────────
+    def _pick_model(self, model: str) -> None:
+        m = "vision" if str(model or "").strip().lower() == "vision" else "evaris"
+        if m == self._sel_model:
+            return
+        self._sel_model = m
+        self._refresh_model_cards()
+        self.model_switched.emit(m)
+
+    def _toggle_model(self) -> None:
+        self._pick_model("evaris" if self._sel_model == "vision" else "vision")
+
+    def _refresh_model_cards(self) -> None:
+        for key, card in self._model_cards.items():
+            on = (key == self._sel_model)
+            card.setChecked(on)
+            badge = self._model_badges[key]
+            if on:
+                card.setStyleSheet(f"""
+                    QPushButton {{
+                        background: {C.PRI_GHO};
+                        border: 1px solid {C.PRI};
+                        border-radius: 5px;
+                    }}
+                """)
+                badge.setText("●  ACTIVE")
+                badge.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
+            else:
+                card.setStyleSheet(f"""
+                    QPushButton {{
+                        background: rgba(0, 14, 22, 180);
+                        border: 1px solid {C.BORDER};
+                        border-radius: 5px;
+                    }}
+                    QPushButton:hover {{ border-color: {C.BORDER_B}; }}
+                """)
+                badge.setText("CLICK TO ENABLE")
+                badge.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+
+        # Highlight EVARIS voice row as active route when EVARIS is selected, dimmed when Vision is active
+        for b in self._model_voice_btns.values():
+            b.setEnabled(self._sel_model == "evaris")
+        self._refresh_voice_btns()
+
+        nxt_label = "EVARIS (HOLOGRAM)" if self._sel_model == "vision" else "VISION (3D MODEL)"
+        self._toggle_btn.setText(f"⇄  SWITCH TO {nxt_label}")
+        self._toggle_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {C.PRI_GHO}; color: {C.PRI};
+                border: 1px solid {C.PRI_DIM}; border-radius: 4px;
+            }}
+            QPushButton:hover {{ border: 1px solid {C.PRI}; }}
+        """)
+
+    # ── voice selection ──────────────────────────────────────────────────────
+    def _on_voice_pick(self, name: str, live_emit: bool = False):
+        self._sel_voice = name
+        self._refresh_voice_btns()
+        if live_emit:
+            self.voice_switched.emit(name)
+
+    def _refresh_voice_btns(self):
+        """Highlight the selected voice pill across both tabs; dim the rest."""
+        for btns in (self._voice_btns, self._model_voice_btns):
+            for name, b in btns.items():
+                on = (name == self._sel_voice)
+                b.setChecked(on)
+                if not b.isEnabled():
+                    b.setStyleSheet(f"""
+                        QPushButton {{ background: transparent; color: {C.TEXT_DIM};
+                            border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    """)
+                elif on:
+                    b.setStyleSheet(f"""
+                        QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                            border: 1px solid {C.PRI}; border-radius: 3px; }}
+                    """)
+                else:
+                    b.setStyleSheet(f"""
+                        QPushButton {{ background: transparent; color: {C.TEXT_MED};
+                            border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                        QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+                    """)
 
     # ── colour flow ──────────────────────────────────────────────────────────
     def _set_color(self, hx: str, update_wheel: bool = True, preview: bool = True):
