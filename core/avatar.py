@@ -26,6 +26,7 @@ is what lets the HueWheel accent picker retint the avatar for free.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 import random
 
 import numpy as np
@@ -33,6 +34,7 @@ from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -41,7 +43,53 @@ from PyQt6.QtGui import (
     QRadialGradient,
 )
 
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
 from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_head_mesh
+
+_VISION_CACHE: dict | None = None
+_VISION_TRIED = False
+
+
+def _get_vision_assets() -> dict | None:
+    """Process-wide cache of the 6-view textured 3D Vision bust & UV texture."""
+    global _VISION_CACHE, _VISION_TRIED
+    if _VISION_TRIED:
+        return _VISION_CACHE
+    _VISION_TRIED = True
+    if cv2 is None:
+        return None
+    here = Path(__file__).resolve().parent
+    npz_p = here / "vision_bust.npz"
+    tex_p = here / "vision_tex.png"
+    if not (npz_p.is_file() and tex_p.is_file()):
+        return None
+    try:
+        from PIL import Image
+        data = np.load(npz_p)
+        tex = np.array(Image.open(tex_p).convert("RGBA"), dtype=np.uint8)
+        _VISION_CACHE = {
+            "verts": np.ascontiguousarray(data["verts"], dtype=np.float32),
+            "vnorms": np.ascontiguousarray(data["vnorms"], dtype=np.float32),
+            "uvs": np.ascontiguousarray(data["uvs"], dtype=np.float32),
+            "jaw": np.ascontiguousarray(data["jaw"], dtype=np.float32),
+            "brow": np.ascontiguousarray(data["brow"], dtype=np.float32),
+            "lips": np.ascontiguousarray(data["lips"], dtype=np.float32),
+            "lip_centre": np.ascontiguousarray(data["lip_centre"], dtype=np.float32),
+            "faces": np.ascontiguousarray(data["faces"], dtype=np.int32),
+            "face_type": np.ascontiguousarray(data["face_type"], dtype=np.int32),
+            "gem_pos": np.ascontiguousarray(data["gem_pos"], dtype=np.float32),
+            "eye_l_pos": np.ascontiguousarray(data["eye_l_pos"], dtype=np.float32),
+            "eye_r_pos": np.ascontiguousarray(data["eye_r_pos"], dtype=np.float32),
+            "span": np.ascontiguousarray(data["span"], dtype=np.float32),
+            "tex": np.ascontiguousarray(tex, dtype=np.uint8),
+        }
+    except Exception:
+        _VISION_CACHE = None
+    return _VISION_CACHE
 
 # Perspective camera distance in head-half-heights. Large enough that the nose
 # does not balloon, small enough to keep a sense of depth.
@@ -175,9 +223,16 @@ class HoloAvatar:
         lips_in = mesh["landmarks"]["lips_in"]
         self._lip_up = np.concatenate([lips_in[10:], lips_in[:1]])
 
-        # Crown (+1.0) down to the bottom of the neck, in head-half-heights.
+        # Crown (+1.0) down to the bottom of the collarbone bust, in head-half-heights.
         # Callers size the head to the room they have with this.
-        self.SPAN = mesh["span"][0] - mesh["span"][1]
+        self._vision_assets = _get_vision_assets() if self.vision else None
+        if self._vision_assets is not None:
+            sp = self._vision_assets["span"]
+            self.SPAN = float(sp[0] - sp[1])
+            self._vv = np.empty_like(self._vision_assets["verts"])
+        else:
+            self.SPAN = mesh["span"][0] - mesh["span"][1]
+            self._vv = None
 
         self._lut_cache: list = []
         self._lut_key = None
@@ -655,14 +710,13 @@ class HoloAvatar:
         if bg is None:
             bg = QColor(0, 0, 0)
         amp = self._glow
-        verts, norms = self._pose()
 
         # ── aura ────────────────────────────────────────────────────────────
         ar = r * 1.95
         grad = QRadialGradient(cx, cy, ar)
         if self.vision:
             rim_col = _blend(QColor(150, 42, 68), primary, 110)
-            grad.setColorAt(0.00, _c(rim_col, 26 + 52 * amp))
+            grad.setColorAt(0.00, _c(rim_col, 24 + 50 * amp))
             grad.setColorAt(0.40, _c(primary, 14 + 30 * amp))
             grad.setColorAt(1.00, _c(primary, 0))
         else:
@@ -673,6 +727,11 @@ class HoloAvatar:
         p.setBrush(QBrush(grad))
         p.drawEllipse(QRectF(cx - ar, cy - ar, ar * 2, ar * 2))
 
+        if self.vision and self._vision_assets is not None:
+            self._paint_vision_textured(p, cx, cy, r, primary, accent, amp)
+            return
+
+        verts, norms = self._pose()
         # ── project ─────────────────────────────────────────────────────────
         w = _CAM_D - verts[:, 2]
         np.maximum(w, 0.35, out=w)
@@ -695,6 +754,206 @@ class HoloAvatar:
                 self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp)
             self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp)
             self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
+
+    def _paint_vision_textured(self, p: QPainter, cx: float, cy: float, r: float,
+                               primary: QColor, accent: QColor, amp: float) -> None:
+        """Render the photorealistic 6-view textured 3D Vision bust with lip-sync."""
+        va = self._vision_assets
+        v = self._vv
+        np.copyto(v, va["verts"])
+
+        # Facial animation: brow lift, lip shaping, jaw swing
+        if abs(self._brow) > 0.004:
+            v[:, 1] += va["brow"] * (self._brow * 0.06)
+
+        if abs(self._wide) > 0.01 and self._mouth > 0.0:
+            k_w = va["lips"] * (self._wide * self._mouth)
+            lc = va["lip_centre"]
+            v[:, 0] += k_w * (v[:, 0] - lc[0]) * 0.45
+            v[:, 1] += k_w * (v[:, 1] - lc[1]) * 0.25
+            v[:, 2] -= k_w * 0.035
+
+        if self._mouth > 0.004:
+            px, py, pz = 0.0, -0.05, -0.10
+            ang = va["jaw"] * (self._mouth * 0.25)
+            ca, sa = np.cos(ang), np.sin(ang)
+            dy = v[:, 1] - py
+            dz = v[:, 2] - pz
+            v[:, 1] = py + dy * ca - dz * sa
+            v[:, 2] = pz + dy * sa + dz * ca
+
+        cy_r, sy_r = math.cos(self._yaw), math.sin(self._yaw)
+        cp_r, sp_r = math.cos(self._pitch), math.sin(self._pitch)
+        rot = np.array([
+            [cy_r, 0.0, sy_r],
+            [sp_r * sy_r, cp_r, -sp_r * cy_r],
+            [-cp_r * sy_r, sp_r, cp_r * cy_r],
+        ], dtype=np.float32)
+
+        vr = v @ rot.T
+        nr = va["vnorms"] @ rot.T
+
+        # Bounding world extents in display-unit radii:
+        # x in [-1.05, +1.05], y in [-1.42, +1.10] -> aspect 2.10 : 2.52
+        cam_d = 5.2
+        r_buf = max(82.0, min(115.0, float(r)))
+        bw = max(172, int(round(r_buf * 2.10)))
+        bh = max(206, int(round(r_buf * 2.52)))
+        bcx = bw * 0.5
+        bcy = bh * (1.10 / 2.52)
+
+        w = np.maximum(cam_d - vr[:, 2], 0.35)
+        k = (cam_d / w) * r_buf
+        xs = bcx + vr[:, 0] * k
+        ys = bcy - vr[:, 1] * k
+
+        faces = va["faces"]
+        ft_all = va["face_type"]
+        uvs = va["uvs"]
+        a, b, c = faces[:, 0], faces[:, 1], faces[:, 2]
+        area2 = (xs[b] - xs[a]) * (ys[c] - ys[a]) - (xs[c] - xs[a]) * (ys[b] - ys[a])
+        nz_tri = (nr[a, 2] + nr[b, 2] + nr[c, 2]) * (1.0 / 3.0)
+        if self._mouth > 0.02:
+            vis = np.flatnonzero(((area2 > 0.04) & (nz_tri > -0.15)) | ((ft_all > 0) & (area2 > 0.005)))
+        else:
+            vis = np.flatnonzero((area2 > 0.04) & (nz_tri > -0.15) & (ft_all == 0))
+
+        out = np.zeros((bh, bw, 4), dtype=np.uint8)
+        if vis.size > 0:
+            fz = (vr[a, 2][vis] + vr[b, 2][vis] + vr[c, 2][vis]) * (1.0 / 3.0)
+            ft_v = ft_all[vis]
+            fz = np.where(ft_v == 1, fz - 0.15, np.where(ft_v == 2, fz - 0.05, fz))
+            order = np.argsort(fz, kind="stable")
+            vis = vis[order]
+
+            tri_uv = uvs[faces[vis]].copy()
+            u_tri = tri_uv[:, :, 0]
+            wrap = (u_tri.max(axis=1) - u_tri.min(axis=1)) > 0.5
+            if wrap.any():
+                uw = u_tri[wrap]
+                uw[uw < 0.5] += 1.0
+                u_tri[wrap] = uw
+                tri_uv[:, :, 0] = u_tri
+
+            tri_xy = np.stack([
+                np.stack([xs[faces[vis, 0]], ys[faces[vis, 0]]], axis=1),
+                np.stack([xs[faces[vis, 1]], ys[faces[vis, 1]]], axis=1),
+                np.stack([xs[faces[vis, 2]], ys[faces[vis, 2]]], axis=1),
+            ], axis=1).astype(np.float32)
+
+            id_buf = np.full((bh, bw), -1, dtype=np.int32)
+            pts_sub = np.round(tri_xy * 4.0).astype(np.int32)
+            for i in range(len(vis)):
+                cv2.fillConvexPoly(id_buf, pts_sub[i], int(i), lineType=cv2.LINE_8, shift=2)
+
+            py_i, px_i = np.nonzero(id_buf >= 0)
+            if py_i.size > 0:
+                tids = id_buf[py_i, px_i]
+                ft = ft_all[vis[tids]]
+
+                p0, p1, p2 = tri_xy[tids, 0], tri_xy[tids, 1], tri_xy[tids, 2]
+                v0 = p1 - p0
+                v1 = p2 - p0
+                v2 = np.stack([px_i - p0[:, 0], py_i - p0[:, 1]], axis=1)
+                den = v0[:, 0] * v1[:, 1] - v1[:, 0] * v0[:, 1]
+                den = np.where(np.abs(den) < 1e-6, 1e-6, den)
+                w1 = np.clip((v2[:, 0] * v1[:, 1] - v1[:, 0] * v2[:, 1]) / den, -0.05, 1.05)
+                w2 = np.clip((v0[:, 0] * v2[:, 1] - v2[:, 0] * v0[:, 1]) / den, -0.05, 1.05)
+                w0 = 1.0 - w1 - w2
+
+                uv_p = w0[:, None] * tri_uv[tids, 0] + w1[:, None] * tri_uv[tids, 1] + w2[:, None] * tri_uv[tids, 2]
+                tex = va["tex"]
+                ht, wt = tex.shape[:2]
+                fx = (uv_p[:, 0] % 1.0) * wt
+                fy = np.clip(uv_p[:, 1] * (ht - 1), 0.0, ht - 1.001)
+                x0 = np.floor(fx).astype(np.int32) % wt
+                y0 = np.floor(fy).astype(np.int32)
+                x1 = (x0 + 1) % wt
+                y1 = np.minimum(y0 + 1, ht - 1)
+                ax = (fx - np.floor(fx))[:, None]
+                ay = (fy - y0)[:, None]
+                c00 = tex[y0, x0].astype(np.float32)
+                c10 = tex[y0, x1].astype(np.float32)
+                c01 = tex[y1, x0].astype(np.float32)
+                c11 = tex[y1, x1].astype(np.float32)
+                col = (c00 * (1.0 - ax) + c10 * ax) * (1.0 - ay) + (c01 * (1.0 - ax) + c11 * ax) * ay
+
+                is_cav = ft == 1
+                is_teeth = ft == 2
+                if is_cav.any():
+                    col[is_cav, :3] = [26.0, 6.0, 12.0]
+                    col[is_cav, 3] = 255.0
+                if is_teeth.any():
+                    col[is_teeth, :3] = [176.0, 142.0, 148.0]
+                    col[is_teeth, 3] = 255.0
+
+                n_p = (w0[:, None] * nr[faces[vis[tids], 0]]
+                       + w1[:, None] * nr[faces[vis[tids], 1]]
+                       + w2[:, None] * nr[faces[vis[tids], 2]])
+                nz_p = np.clip(n_p[:, 2], 0.0, 1.0)
+                rim = np.where(ft == 0, (1.0 - nz_p) ** 2.6 * (0.20 + 0.16 * amp), 0.0)
+                col[:, 0] = col[:, 0] * (1.0 - rim) + primary.red() * rim
+                col[:, 1] = col[:, 1] * (1.0 - rim) + primary.green() * rim
+                col[:, 2] = col[:, 2] * (1.0 - rim) + primary.blue() * rim
+
+                out[py_i, px_i] = np.clip(col, 0, 255).astype(np.uint8)
+
+                # Soft 1px outer silhouette antialiasing
+                alpha_ch = out[:, :, 3]
+                blurred_a = cv2.GaussianBlur(alpha_ch, (3, 3), 0.65)
+                edge_ring = (alpha_ch > 0) & (blurred_a < 235)
+                out[edge_ring, 3] = np.minimum(alpha_ch[edge_ring], blurred_a[edge_ring])
+
+        # Draw textured bust onto QPainter target box matching exact display scale `r`
+        target_w = r * 2.10
+        target_h = r * 2.52
+        target_rect = QRectF(cx - target_w * 0.5, cy - r * 1.10, target_w, target_h)
+        qimg = QImage(out.data, bw, bh, bw * 4, QImage.Format.Format_RGBA8888)
+        prev_smooth = bool(p.renderHints() & QPainter.RenderHint.SmoothPixmapTransform)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawImage(target_rect, qimg)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, prev_smooth)
+
+        # Overlay natural crimson eyelids when blinking (`_blink > 0.02`)
+        if self._blink > 0.02:
+            for epos0 in (va["eye_l_pos"], va["eye_r_pos"]):
+                ep = epos0 @ rot.T
+                en = (epos0 / max(1e-5, float(np.linalg.norm(epos0)))) @ rot.T
+                if float(en[2]) <= 0.15:
+                    continue
+                ew = max(0.35, cam_d - float(ep[2]))
+                ek = (cam_d / ew) * r
+                ex = cx + float(ep[0]) * ek
+                ey = cy - float(ep[1]) * ek
+                erx = 0.095 * ek * max(0.3, float(en[2]))
+                eh = 0.072 * ek * self._blink
+                lid_rect = QRectF(ex - erx, ey - 0.034 * ek, erx * 2.0, eh)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(134, 34, 54, int(245 * self._blink))))
+                p.drawEllipse(lid_rect)
+                p.setPen(QPen(QColor(34, 6, 12, int(215 * self._blink)), 1.4))
+                p.drawLine(QLineF(ex - erx * 0.88, lid_rect.bottom() - eh * 0.12,
+                                 ex + erx * 0.88, lid_rect.bottom() - eh * 0.12))
+
+        # Overlay living Mind Stone pulse & optical flare aligned to 3D forehead gem
+        gp = va["gem_pos"] @ rot.T
+        gn = np.array([0.0, 0.25, 0.97], dtype=np.float32) @ rot.T
+        if float(gn[2]) > 0.15:
+            gw = max(0.35, cam_d - float(gp[2]))
+            gk = (cam_d / gw) * r
+            gx = cx + float(gp[0]) * gk
+            gy = cy - float(gp[1]) * gk
+            gr = gk * (0.14 + 0.12 * amp)
+            ag = QRadialGradient(gx, gy, gr)
+            ag.setColorAt(0.0, QColor(255, 246, 168, int(85 + 125 * amp)))
+            ag.setColorAt(0.45, QColor(255, 198, 70, int(35 + 55 * amp)))
+            ag.setColorAt(1.0, QColor(255, 175, 40, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(ag))
+            p.drawEllipse(QPointF(gx, gy), gr, gr * 0.72)
+            fl_w = gk * (0.15 + 0.14 * amp)
+            p.setPen(QPen(QColor(255, 244, 180, int(65 + 115 * amp)), 1.2))
+            p.drawLine(QLineF(gx - fl_w, gy, gx + fl_w, gy))
 
     def _paint_surface(self, p: QPainter, xs, ys, norms, verts,
                        primary: QColor, bg: QColor, amp: float) -> None:
