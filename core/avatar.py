@@ -36,12 +36,25 @@ from PyQt6.QtGui import (
     QColor,
     QImage,
     QLinearGradient,
+    QOffscreenSurface,
+    QOpenGLContext,
     QPainter,
     QPainterPath,
     QPen,
     QPolygonF,
     QRadialGradient,
+    QSurfaceFormat,
 )
+
+try:
+    from PyQt6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+    import OpenGL.GL as gl
+    _HAS_GL = True
+except Exception:
+    QOpenGLFramebufferObject = None
+    QOpenGLFramebufferObjectFormat = None
+    gl = None
+    _HAS_GL = False
 
 try:
     import cv2
@@ -55,22 +68,24 @@ _VISION_TRIED = False
 
 
 def _get_vision_assets() -> dict | None:
-    """Process-wide cache of the 6-view textured 3D Vision bust & UV texture."""
+    """Process-wide cache of the 6-view 4K textured 3D Vision bust & detail map."""
     global _VISION_CACHE, _VISION_TRIED
     if _VISION_TRIED:
         return _VISION_CACHE
     _VISION_TRIED = True
-    if cv2 is None:
-        return None
     here = Path(__file__).resolve().parent
     npz_p = here / "vision_bust.npz"
     tex_p = here / "vision_tex.png"
+    det_p = here / "vision_detail.png"
     if not (npz_p.is_file() and tex_p.is_file()):
         return None
     try:
         from PIL import Image
         data = np.load(npz_p)
         tex = np.array(Image.open(tex_p).convert("RGBA"), dtype=np.uint8)
+        detail = None
+        if det_p.is_file():
+            detail = np.array(Image.open(det_p).convert("RGB"), dtype=np.uint8)
         _VISION_CACHE = {
             "verts": np.ascontiguousarray(data["verts"], dtype=np.float32),
             "vnorms": np.ascontiguousarray(data["vnorms"], dtype=np.float32),
@@ -86,10 +101,350 @@ def _get_vision_assets() -> dict | None:
             "eye_r_pos": np.ascontiguousarray(data["eye_r_pos"], dtype=np.float32),
             "span": np.ascontiguousarray(data["span"], dtype=np.float32),
             "tex": np.ascontiguousarray(tex, dtype=np.uint8),
+            "detail": np.ascontiguousarray(detail, dtype=np.uint8) if detail is not None else None,
         }
     except Exception:
         _VISION_CACHE = None
     return _VISION_CACHE
+
+
+_VERT_SHADER = """
+#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_rig;
+
+uniform float u_brow;
+uniform float u_wide;
+uniform float u_mouth;
+uniform vec3 u_lip_c;
+uniform mat3 u_rot;
+
+out vec2 v_uv;
+out vec3 v_norm;
+out vec3 v_pos;
+out float v_ftype;
+
+void main() {
+    vec3 p = a_pos;
+    float jw = a_rig.x;
+    float bw = a_rig.y;
+    float lw = a_rig.z;
+    v_ftype = a_rig.w;
+
+    p.y += bw * (u_brow * 0.06);
+    if (abs(u_wide) > 0.01 && u_mouth > 0.0) {
+        float kw = lw * (u_wide * u_mouth);
+        p.x += kw * (p.x - u_lip_c.x) * 0.45;
+        p.y += kw * (p.y - u_lip_c.y) * 0.25;
+        p.z -= kw * 0.035;
+    }
+    if (u_mouth > 0.004) {
+        float ang = jw * (u_mouth * 0.25);
+        float ca = cos(ang);
+        float sa = sin(ang);
+        float dy = p.y - (-0.05);
+        float dz = p.z - (-0.10);
+        p.y = -0.05 + dy * ca - dz * sa;
+        p.z = -0.10 + dy * sa + dz * ca;
+    }
+
+    vec3 vr = u_rot * p;
+    v_norm = normalize(u_rot * a_norm);
+    v_pos = vr;
+    v_uv = a_uv;
+
+    float w_clip = max(0.35, 5.2 - vr.z) / 5.2;
+    gl_Position = vec4(
+        vr.x / 1.05,
+        (vr.y + 0.16 * w_clip) / 1.26,
+        clamp(-vr.z / 3.0, -0.95, 0.95) * w_clip,
+        w_clip
+    );
+}
+"""
+
+_FRAG_SHADER = """
+#version 330 core
+in vec2 v_uv;
+in vec3 v_norm;
+in vec3 v_pos;
+in float v_ftype;
+
+uniform sampler2D u_tex;
+uniform sampler2D u_detail;
+uniform int u_has_detail;
+uniform float u_blink;
+uniform float u_glow;
+uniform float u_mouth;
+uniform vec2 u_gaze;
+uniform vec3 u_primary;
+
+out vec4 fragColor;
+
+void main() {
+    if (v_ftype > 0.5 && v_ftype < 1.5) {
+        float depth_ao = clamp((v_pos.z + 0.05) * 2.2, 0.35, 1.0);
+        vec3 cav = vec3(0.095, 0.022, 0.042) * depth_ao;
+        fragColor = vec4(cav, 1.0);
+        return;
+    }
+    if (v_ftype >= 1.5) {
+        float lip_sh = 0.72 + 0.28 * clamp(u_mouth, 0.0, 1.0);
+        vec3 teeth = vec3(0.68, 0.56, 0.58) * lip_sh;
+        fragColor = vec4(teeth, 1.0);
+        return;
+    }
+
+    vec4 texel = texture(u_tex, v_uv);
+    if (texel.a < 0.14) discard;
+    float alpha = smoothstep(0.14, 0.48, texel.a);
+
+    vec3 col = texel.rgb;
+    vec3 n = normalize(v_norm);
+
+    if (u_has_detail != 0) {
+        vec3 det = texture(u_detail, v_uv).rgb;
+        vec2 bump = (det.rg - 0.5) * 0.90;
+        n = normalize(n + vec3(bump.x, -bump.y, 0.0));
+        float spec_m = det.b;
+        vec3 h_vec = normalize(vec3(-0.34, 0.42, 0.84));
+        float sp = pow(max(dot(n, h_vec), 0.0), mix(18.0, 40.0, spec_m));
+        col += vec3(1.0, 0.96, 0.94) * (sp * spec_m * 0.17);
+    }
+
+    // Subtle animated corneal highlight shift in 4K iris sockets
+    vec2 el_c = vec2(0.44336, 0.34180);
+    vec2 er_c = vec2(0.55908, 0.34277);
+    for (int ei = 0; ei < 2; ++ei) {
+        vec2 ec = (ei == 0) ? el_c : er_c;
+        vec2 g_off = vec2(u_gaze.x * 0.0022, -u_gaze.y * 0.0018);
+        vec2 d_iris = (v_uv - (ec + g_off)) * vec2(1.0, 0.5);
+        float gd = dot(d_iris, d_iris);
+        col += vec3(0.65, 0.88, 1.0) * (exp(-gd * 320000.0) * 0.18);
+
+        // Smooth organic upper eyelid blink in UV coordinates
+        if (u_blink > 0.02) {
+            vec2 de = (v_uv - ec) / vec2(0.021, 0.018);
+            float e_mask = clamp(1.0 - dot(de, de), 0.0, 1.0);
+            float v_top = ec.y - 0.015;
+            float v_bot = v_top + 0.034 * u_blink;
+            if (e_mask > 0.04 && v_uv.y >= v_top - 0.002 && v_uv.y <= v_bot + 0.002) {
+                float edge = smoothstep(v_bot + 0.002, v_bot - 0.001, v_uv.y);
+                float shade = 0.78 + 0.22 * smoothstep(v_top, v_bot, v_uv.y);
+                vec3 lid = vec3(0.49, 0.12, 0.20) * shade;
+                float lash = smoothstep(0.0022, 0.0, abs(v_uv.y - v_bot)) * 0.68;
+                lid = mix(lid, vec3(0.10, 0.02, 0.04), lash);
+                col = mix(col, lid, edge * smoothstep(0.04, 0.30, e_mask));
+            }
+        }
+    }
+
+    // Living Mind Stone bloom when speaking
+    vec2 dg = (v_uv - vec2(0.500, 0.140)) * vec2(1.0, 0.5);
+    float g_bloom = exp(-dot(dg, dg) * 1400.0) * (0.06 + 0.22 * u_glow);
+    col += vec3(1.0, 0.86, 0.38) * g_bloom;
+
+    // Subtle HUD Fresnel rim lighting
+    float rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.7) * (0.20 + 0.18 * u_glow);
+    col = mix(col, u_primary, rim);
+
+    fragColor = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+}
+"""
+
+
+class _VisionGLRenderer:
+    """Hardware-accelerated OpenGL 3.3 MSAA 4K bust renderer via QOffscreenSurface."""
+
+    def __init__(self, va: dict) -> None:
+        self._ready = False
+        self._failed = False
+        self._ctx: QOpenGLContext | None = None
+        self._surf: QOffscreenSurface | None = None
+        self._msaa_fbo = None
+        self._res_fbo = None
+        self._fbo_sz = (0, 0)
+        self._prog = 0
+        self._vao = 0
+        self._vbo = 0
+        self._tex_id = 0
+        self._det_id = 0
+        self._n_verts = 0
+        self._va = va
+
+    def _compile_shader(self, src: str, stype: int) -> int:
+        sid = gl.glCreateShader(stype)
+        gl.glShaderSource(sid, src)
+        gl.glCompileShader(sid)
+        if not gl.glGetShaderiv(sid, gl.GL_COMPILE_STATUS):
+            raise RuntimeError(gl.glGetShaderInfoLog(sid))
+        return sid
+
+    def _ensure_init(self) -> bool:
+        if self._ready:
+            return True
+        if self._failed or not _HAS_GL:
+            return False
+        try:
+            fmt = QSurfaceFormat()
+            fmt.setVersion(3, 3)
+            fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+            surf = QOffscreenSurface()
+            surf.setFormat(fmt)
+            surf.create()
+            ctx = QOpenGLContext()
+            ctx.setFormat(fmt)
+            if not (ctx.create() and ctx.makeCurrent(surf)):
+                self._failed = True
+                return False
+
+            vs = self._compile_shader(_VERT_SHADER, gl.GL_VERTEX_SHADER)
+            fs = self._compile_shader(_FRAG_SHADER, gl.GL_FRAGMENT_SHADER)
+            prog = gl.glCreateProgram()
+            gl.glAttachShader(prog, vs)
+            gl.glAttachShader(prog, fs)
+            gl.glLinkProgram(prog)
+            gl.glDeleteShader(vs)
+            gl.glDeleteShader(fs)
+            if not gl.glGetProgramiv(prog, gl.GL_LINK_STATUS):
+                raise RuntimeError(gl.glGetProgramInfoLog(prog))
+
+            va = self._va
+            faces = va["faces"]
+            idx = faces.ravel()
+            pos = va["verts"][idx]
+            nrm = va["vnorms"][idx]
+            uv = va["uvs"][idx]
+            rig = np.stack([
+                va["jaw"][idx],
+                va["brow"][idx],
+                va["lips"][idx],
+                np.repeat(va["face_type"].astype(np.float32), 3),
+            ], axis=1)
+            inter = np.ascontiguousarray(np.hstack([pos, nrm, uv, rig]), dtype=np.float32)
+            self._n_verts = len(idx)
+
+            vao = gl.glGenVertexArrays(1)
+            vbo = gl.glGenBuffers(1)
+            gl.glBindVertexArray(vao)
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo)
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, inter.nbytes, inter, gl.GL_STATIC_DRAW)
+
+            stride = 12 * 4
+            gl.glEnableVertexAttribArray(0)
+            gl.glVertexAttribPointer(0, 3, gl.GL_FLOAT, gl.GL_FALSE, stride, gl.ctypes.c_void_p(0))
+            gl.glEnableVertexAttribArray(1)
+            gl.glVertexAttribPointer(1, 3, gl.GL_FLOAT, gl.GL_FALSE, stride, gl.ctypes.c_void_p(12))
+            gl.glEnableVertexAttribArray(2)
+            gl.glVertexAttribPointer(2, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, gl.ctypes.c_void_p(24))
+            gl.glEnableVertexAttribArray(3)
+            gl.glVertexAttribPointer(3, 4, gl.GL_FLOAT, gl.GL_FALSE, stride, gl.ctypes.c_void_p(32))
+            gl.glBindVertexArray(0)
+
+            tex_id = gl.glGenTextures(1)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, tex_id)
+            tex = va["tex"]
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, tex.shape[1], tex.shape[0], 0,
+                            gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, tex)
+            gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
+            try:
+                gl.glTexParameterf(gl.GL_TEXTURE_2D, 0x84FE, 16.0)
+            except Exception:
+                pass
+
+            det_id = 0
+            det = va.get("detail")
+            if det is not None:
+                det_id = gl.glGenTextures(1)
+                gl.glBindTexture(gl.GL_TEXTURE_2D, det_id)
+                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGB8, det.shape[1], det.shape[0], 0,
+                                gl.GL_RGB, gl.GL_UNSIGNED_BYTE, det)
+                gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
+                gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
+
+            ctx.doneCurrent()
+            self._surf = surf
+            self._ctx = ctx
+            self._prog = prog
+            self._vao = vao
+            self._vbo = vbo
+            self._tex_id = tex_id
+            self._det_id = det_id
+            self._ready = True
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def render(self, bw: int, bh: int, rot: np.ndarray, brow: float, wide: float,
+               mouth: float, blink: float, glow: float, gaze: list[float],
+               primary: QColor) -> QImage | None:
+        if not self._ensure_init():
+            return None
+        try:
+            if not self._ctx.makeCurrent(self._surf):
+                return None
+            if self._fbo_sz != (bw, bh) or self._msaa_fbo is None:
+                msaa_fmt = QOpenGLFramebufferObjectFormat()
+                msaa_fmt.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
+                msaa_fmt.setSamples(4)
+                self._msaa_fbo = QOpenGLFramebufferObject(bw, bh, msaa_fmt)
+                self._res_fbo = QOpenGLFramebufferObject(bw, bh)
+                self._fbo_sz = (bw, bh)
+
+            self._msaa_fbo.bind()
+            gl.glViewport(0, 0, bw, bh)
+            gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+            gl.glEnable(gl.GL_DEPTH_TEST)
+            gl.glDepthFunc(gl.GL_LESS)
+            gl.glDisable(gl.GL_BLEND)
+            gl.glDisable(gl.GL_CULL_FACE)
+
+            gl.glUseProgram(self._prog)
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_brow"), float(brow))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_wide"), float(wide))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_mouth"), float(mouth))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_blink"), float(blink))
+            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_glow"), float(glow))
+            gl.glUniform2f(gl.glGetUniformLocation(self._prog, "u_gaze"), float(gaze[0]), float(gaze[1]))
+            lc = self._va["lip_centre"]
+            gl.glUniform3f(gl.glGetUniformLocation(self._prog, "u_lip_c"), float(lc[0]), float(lc[1]), float(lc[2]))
+            gl.glUniform3f(gl.glGetUniformLocation(self._prog, "u_primary"),
+                           primary.redF(), primary.greenF(), primary.blueF())
+            gl.glUniformMatrix3fv(gl.glGetUniformLocation(self._prog, "u_rot"), 1, gl.GL_TRUE, rot)
+
+            gl.glActiveTexture(gl.GL_TEXTURE0)
+            gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_id)
+            gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_tex"), 0)
+
+            gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_has_detail"), 1 if self._det_id else 0)
+            if self._det_id:
+                gl.glActiveTexture(gl.GL_TEXTURE1)
+                gl.glBindTexture(gl.GL_TEXTURE_2D, self._det_id)
+                gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_detail"), 1)
+
+            gl.glBindVertexArray(self._vao)
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, self._n_verts)
+            gl.glBindVertexArray(0)
+            self._msaa_fbo.release()
+
+            QOpenGLFramebufferObject.blitFramebuffer(self._res_fbo, self._msaa_fbo)
+            qimg = self._res_fbo.toImage()
+            self._ctx.doneCurrent()
+            return qimg
+        except Exception:
+            self._failed = True
+            return None
 
 # Perspective camera distance in head-half-heights. Large enough that the nose
 # does not balloon, small enough to keep a sense of depth.
@@ -230,9 +585,11 @@ class HoloAvatar:
             sp = self._vision_assets["span"]
             self.SPAN = float(sp[0] - sp[1])
             self._vv = np.empty_like(self._vision_assets["verts"])
+            self._gl_vision = _VisionGLRenderer(self._vision_assets) if _HAS_GL else None
         else:
             self.SPAN = mesh["span"][0] - mesh["span"][1]
             self._vv = None
+            self._gl_vision = None
 
         self._lut_cache: list = []
         self._lut_key = None
@@ -757,8 +1114,45 @@ class HoloAvatar:
 
     def _paint_vision_textured(self, p: QPainter, cx: float, cy: float, r: float,
                                primary: QColor, accent: QColor, amp: float) -> None:
-        """Render the photorealistic 6-view textured 3D Vision bust with lip-sync."""
+        """Render the 4K 6-view textured 3D Vision bust using GPU OpenGL MSAA (with CPU fallback)."""
         va = self._vision_assets
+        cy_r, sy_r = math.cos(self._yaw), math.sin(self._yaw)
+        cp_r, sp_r = math.cos(self._pitch), math.sin(self._pitch)
+        rot = np.array([
+            [cy_r, 0.0, sy_r],
+            [sp_r * sy_r, cp_r, -sp_r * cy_r],
+            [-cp_r * sy_r, sp_r, cp_r * cy_r],
+        ], dtype=np.float32)
+
+        dev = p.device()
+        dpr = float(dev.devicePixelRatioF()) if hasattr(dev, "devicePixelRatioF") else 1.0
+        dpr = max(1.0, dpr)
+
+        target_w = r * 2.10
+        target_h = r * 2.52
+        target_rect = QRectF(cx - target_w * 0.5, cy - r * 1.10, target_w, target_h)
+        cam_d = 5.2
+
+        # Hardware-accelerated OpenGL 4K MSAA FBO path (supersampled >= 1.5x for razor crispness)
+        if self._gl_vision is not None:
+            ss = max(dpr, 1.5)
+            gl_w = max(320, min(2520, int(round(target_w * ss))))
+            gl_h = max(384, min(3024, int(round(target_h * ss))))
+            qimg_gl = self._gl_vision.render(
+                gl_w, gl_h, rot, self._brow, self._wide, self._mouth,
+                self._blink, amp, self._gaze, primary,
+            )
+            if qimg_gl is not None and not qimg_gl.isNull():
+                prev_smooth = bool(p.renderHints() & QPainter.RenderHint.SmoothPixmapTransform)
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                p.drawImage(target_rect, qimg_gl)
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, prev_smooth)
+                self._paint_gem_flare(p, cx, cy, r, cam_d, rot, va["gem_pos"], amp)
+                return
+
+        if cv2 is None:
+            return
+
         v = self._vv
         np.copyto(v, va["verts"])
 
@@ -782,23 +1176,12 @@ class HoloAvatar:
             v[:, 1] = py + dy * ca - dz * sa
             v[:, 2] = pz + dy * sa + dz * ca
 
-        cy_r, sy_r = math.cos(self._yaw), math.sin(self._yaw)
-        cp_r, sp_r = math.cos(self._pitch), math.sin(self._pitch)
-        rot = np.array([
-            [cy_r, 0.0, sy_r],
-            [sp_r * sy_r, cp_r, -sp_r * cy_r],
-            [-cp_r * sy_r, sp_r, cp_r * cy_r],
-        ], dtype=np.float32)
-
         vr = v @ rot.T
         nr = va["vnorms"] @ rot.T
 
-        # Bounding world extents in display-unit radii:
-        # x in [-1.05, +1.05], y in [-1.42, +1.10] -> aspect 2.10 : 2.52
-        cam_d = 5.2
-        r_buf = max(82.0, min(115.0, float(r)))
-        bw = max(172, int(round(r_buf * 2.10)))
-        bh = max(206, int(round(r_buf * 2.52)))
+        r_buf = max(120.0, min(220.0, float(r) * dpr))
+        bw = max(252, int(round(r_buf * 2.10)))
+        bh = max(302, int(round(r_buf * 2.52)))
         bcx = bw * 0.5
         bcy = bh * (1.10 / 2.52)
 
@@ -898,23 +1281,17 @@ class HoloAvatar:
 
                 out[py_i, px_i] = np.clip(col, 0, 255).astype(np.uint8)
 
-                # Soft 1px outer silhouette antialiasing
                 alpha_ch = out[:, :, 3]
                 blurred_a = cv2.GaussianBlur(alpha_ch, (3, 3), 0.65)
                 edge_ring = (alpha_ch > 0) & (blurred_a < 235)
                 out[edge_ring, 3] = np.minimum(alpha_ch[edge_ring], blurred_a[edge_ring])
 
-        # Draw textured bust onto QPainter target box matching exact display scale `r`
-        target_w = r * 2.10
-        target_h = r * 2.52
-        target_rect = QRectF(cx - target_w * 0.5, cy - r * 1.10, target_w, target_h)
         qimg = QImage(out.data, bw, bh, bw * 4, QImage.Format.Format_RGBA8888)
         prev_smooth = bool(p.renderHints() & QPainter.RenderHint.SmoothPixmapTransform)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.drawImage(target_rect, qimg)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, prev_smooth)
 
-        # Overlay natural crimson eyelids when blinking (`_blink > 0.02`)
         if self._blink > 0.02:
             for epos0 in (va["eye_l_pos"], va["eye_r_pos"]):
                 ep = epos0 @ rot.T
@@ -935,8 +1312,13 @@ class HoloAvatar:
                 p.drawLine(QLineF(ex - erx * 0.88, lid_rect.bottom() - eh * 0.12,
                                  ex + erx * 0.88, lid_rect.bottom() - eh * 0.12))
 
-        # Overlay living Mind Stone pulse & optical flare aligned to 3D forehead gem
-        gp = va["gem_pos"] @ rot.T
+        self._paint_gem_flare(p, cx, cy, r, cam_d, rot, va["gem_pos"], amp)
+
+    @staticmethod
+    def _paint_gem_flare(p: QPainter, cx: float, cy: float, r: float, cam_d: float,
+                         rot: np.ndarray, gem_pos0: np.ndarray, amp: float) -> None:
+        """Overlay living Mind Stone pulse & optical flare aligned to 3D forehead gem."""
+        gp = gem_pos0 @ rot.T
         gn = np.array([0.0, 0.25, 0.97], dtype=np.float32) @ rot.T
         if float(gn[2]) > 0.15:
             gw = max(0.35, cam_d - float(gp[2]))
