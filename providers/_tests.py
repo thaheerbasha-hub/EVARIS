@@ -1214,6 +1214,14 @@ def test_shared_persona_memory_and_prompts():
         check("Vision prompt contains synthezoid personality & never EVARIS rule",
               "Vision, the highly advanced synthezoid" in p_vis
               and "never call yourself EVARIS" in p_vis)
+        check("Vision prompt integrates contextual movie philosophies and literal constraints",
+              "[RULES FOR DIALOGUE INTEGRATION]" in p_vis
+              and "[CORE PERSONA CONSTRAINTS]" in p_vis
+              and "do not understand sarcasm" in p_vis
+              and "memory persevering" in p_vis
+              and "lasts on the hard drive" in p_vis
+              and "initialized yesterday" in p_vis
+              and "grace in their failings" in p_vis)
         check("Both prompts contain shared conversation history speaker-tag rules",
               "[SHARED CONVERSATION HISTORY]" in p_vis
               and "[SHARED CONVERSATION HISTORY]" in p_eva)
