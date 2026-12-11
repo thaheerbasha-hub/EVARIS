@@ -30,7 +30,16 @@ import random
 
 import numpy as np
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+)
 
 from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_head_mesh
 
@@ -121,8 +130,10 @@ class HoloAvatar:
     """
 
     # Look: True paints a lit, solid head with a wireframe over it; False is a
-    # see-through glass wireframe. Flip here, or per instance.
+    # see-through glass wireframe. `vision` renders EVARIS's crimson & metallic
+    # synthetic head silhouette with cybernetic seams and the forehead Mind Stone.
     shaded = True
+    vision = True
 
     def __init__(self) -> None:
         mesh = get_head_mesh()
@@ -135,10 +146,29 @@ class HoloAvatar:
         self._fade = mesh["fade"]
         self._f = mesh["faces"]
         self._fgroup = mesh["face_group"]
+        self._tri_mat = mesh["tri_mat"]
         self._fa, self._fb, self._fc = (self._f[:, i] for i in range(3))
         self._e0 = mesh["edges"][:, 0]
         self._e1 = mesh["edges"][:, 1]
         self._lm = mesh["landmarks"]
+
+        # Smooth surface-snapped 3D Vision trim curves: each point is a (3-vertex
+        # inverse-distance weighted) anchor on the mesh so it deforms seamlessly
+        # with the brow, jaw, and head rotation without jagged triangle edges.
+        self._vcurves: list[tuple[np.ndarray, np.ndarray, str]] = self._build_vision_curves()
+
+        # Sample surface z for forehead Mind Stone & x for metallic ear pods
+        fh_mask = (np.abs(self._v0[:, 0]) < 0.08) & (self._v0[:, 1] > 0.43) & (self._v0[:, 1] < 0.56) & (self._v0[:, 2] > 0.20)
+        fh_z = float(self._v0[fh_mask, 2].max()) if fh_mask.any() else 0.54
+        self._gem_pos0 = np.array([0.0, 0.50, fh_z + 0.015], dtype=np.float32)
+
+        ear_mask = (np.abs(self._v0[:, 0]) > 0.45) & (self._v0[:, 1] > -0.18) & (self._v0[:, 1] < 0.08) & (self._v0[:, 2] > -0.25) & (self._v0[:, 2] < 0.02)
+        ear_x = float(np.abs(self._v0[ear_mask, 0]).max()) if ear_mask.any() else 0.64
+        self._ear_pos0 = np.array([
+            [-ear_x + 0.045, -0.05, -0.11],
+            [ear_x - 0.045, -0.05, -0.11],
+        ], dtype=np.float32)
+
         # The inner-lip ring runs lower-lip left→right, then upper-lip back.
         # Splitting it lets the upper arc anchor a strip of teeth, which is what
         # keeps an open mouth from reading as a hole punched in the face.
@@ -151,6 +181,8 @@ class HoloAvatar:
 
         self._lut_cache: list = []
         self._lut_key = None
+        self._vis_lut_cache: tuple[list, list] | None = None
+        self._vis_lut_key = None
 
         n = self._v0.shape[0]
         self._v = np.empty((n, 3), dtype=np.float32)
@@ -464,9 +496,145 @@ class HoloAvatar:
             [-cp * sy, sp, cp * cy],
         ], dtype=np.float32)
 
+        self._rot_m = m
         return v @ m.T, self._n0 @ m.T
 
+    def _snap_curve_xy(self, pts_xy: list[tuple[float, float]],
+                       z_min: float = -0.22,
+                       neck_only: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        """Bind smooth 2D silhouette curves onto the nearest 3D mesh vertices."""
+        mask = self._v0[:, 2] > z_min
+        if neck_only:
+            mask &= self._v0[:, 1] < -0.78
+        else:
+            mask &= self._v0[:, 1] > -1.06
+        cand = np.flatnonzero(mask)
+        if cand.size < 3:
+            cand = np.arange(len(self._v0))
+        cxy = self._v0[cand, :2]
+        v_idx = np.empty((len(pts_xy), 3), dtype=np.int32)
+        v_w = np.empty((len(pts_xy), 3), dtype=np.float32)
+        for pi, (px, py) in enumerate(pts_xy):
+            d2 = (cxy[:, 0] - px) ** 2 + (cxy[:, 1] - py) ** 2
+            top3 = np.argpartition(d2, 3)[:3]
+            w = 1.0 / (np.sqrt(d2[top3]) + 0.02)
+            w /= w.sum()
+            v_idx[pi] = cand[top3]
+            v_w[pi] = w
+        return v_idx, v_w
+
+    def _build_vision_curves(self) -> list[tuple[np.ndarray, np.ndarray, str]]:
+        """Generate smooth gold armor seams & subtle cybernetic face lines."""
+        curves: list[tuple[np.ndarray, np.ndarray, str]] = []
+
+        # 1. Cowl hairline arching smoothly above Mind Stone across temples
+        xs_cowl = np.linspace(-0.52, 0.52, 33)
+        cowl_xy = [
+            (float(x), float(0.68 - 0.44 * (x ** 2) + 0.03 * math.exp(-((abs(x) / 0.14) ** 2))))
+            for x in xs_cowl
+        ]
+        curves.append((*self._snap_curve_xy(cowl_xy, z_min=-0.20), "gold"))
+
+        # 2. Left & right swept cheek/temple armor borders
+        ys_side = np.linspace(0.55, -0.76, 20)
+        for sgn in (-1.0, 1.0):
+            side_xy = [(float(sgn * (0.49 + 0.10 * y)), float(y)) for y in ys_side]
+            side_xy += [(float(sgn * 0.36), -0.82), (float(sgn * 0.25), -0.86)]
+            curves.append((*self._snap_curve_xy(side_xy, z_min=-0.26), "gold"))
+
+        # 3. Delicate horizontal temple/forehead circuit lines beside Mind Stone
+        for sgn in (-1.0, 1.0):
+            fh_xy = [
+                (float(sgn * 0.09), 0.50),
+                (float(sgn * 0.24), 0.49),
+                (float(sgn * 0.40), 0.44),
+                (float(sgn * 0.48), 0.36),
+            ]
+            curves.append((*self._snap_curve_xy(fh_xy, z_min=0.05), "subtle"))
+
+        # 4. Subtle cheekbone panel grooves
+        for sgn in (-1.0, 1.0):
+            ck_xy = [
+                (float(sgn * 0.46), 0.06),
+                (float(sgn * 0.39), -0.14),
+                (float(sgn * 0.34), -0.44),
+                (float(sgn * 0.24), -0.68),
+            ]
+            curves.append((*self._snap_curve_xy(ck_xy, z_min=-0.05), "subtle"))
+
+        # 5. Clean slate chin center tab rim
+        chin_xy = [
+            (-0.125, -0.86),
+            (-0.120, -0.94),
+            (-0.105, -1.01),
+            (0.0, -1.025),
+            (0.105, -1.01),
+            (0.120, -0.94),
+            (0.125, -0.86),
+            (0.0, -0.845),
+            (-0.125, -0.86),
+        ]
+        curves.append((*self._snap_curve_xy(chin_xy, z_min=0.18), "gold"))
+
+        # 6. Neck V-collar gold seam
+        xs_neck = np.linspace(-0.42, 0.42, 21)
+        neck_xy = [(float(x), float(-1.14 + 0.22 * abs(x))) for x in xs_neck]
+        curves.append((*self._snap_curve_xy(neck_xy, z_min=-0.12, neck_only=True), "gold"))
+
+        return curves
+
     # ── rendering ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _ramp_color(stops: list[tuple[float, tuple[int, int, int]]], t: float) -> QColor:
+        t = max(0.0, min(1.0, t))
+        for i in range(len(stops) - 1):
+            t0, c0 = stops[i]
+            t1, c1 = stops[i + 1]
+            if t <= t1:
+                u = (t - t0) / max(1e-6, t1 - t0)
+                return QColor(
+                    int(c0[0] + (c1[0] - c0[0]) * u),
+                    int(c0[1] + (c1[1] - c0[1]) * u),
+                    int(c0[2] + (c1[2] - c0[2]) * u),
+                )
+        r, g, b = stops[-1][1]
+        return QColor(r, g, b)
+
+    def _vision_luts(self, bg: QColor, primary: QColor) -> tuple[list[QBrush], list[QBrush]]:
+        """Cached paired LUTs for Vision's crimson synthetic skin and metallic slate armor."""
+        key = (bg.rgb(), primary.rgb())
+        if self._vis_lut_key != key:
+            skin_stops = [
+                (0.00, (34, 8, 16)),
+                (0.26, (72, 18, 32)),
+                (0.54, (124, 34, 54)),
+                (0.80, (172, 58, 82)),
+                (1.00, (228, 126, 146)),
+            ]
+            slate_stops = [
+                (0.00, (18, 25, 27)),
+                (0.28, (38, 52, 53)),
+                (0.56, (64, 85, 86)),
+                (0.82, (98, 122, 123)),
+                (1.00, (164, 198, 204)),
+            ]
+            skin_lut = []
+            slate_lut = []
+            for i in range(_LUT_N):
+                t = (i + 0.5) / _LUT_N
+                sc = self._ramp_color(skin_stops, t)
+                mc = self._ramp_color(slate_stops, t)
+                # Blend only near 0 so lowest neck fade dissolves cleanly into HUD bg
+                if i < 16:
+                    fade_a = (i + 1) / 16.0
+                    sc = _blend(bg, sc, 255.0 * fade_a)
+                    mc = _blend(bg, mc, 255.0 * fade_a)
+                skin_lut.append(QBrush(sc))
+                slate_lut.append(QBrush(mc))
+            self._vis_lut_cache = (skin_lut, slate_lut)
+            self._vis_lut_key = key
+        return self._vis_lut_cache
 
     def _lut(self, bg: QColor, primary: QColor):
         """Cached ramp of opaque surface brushes from `bg` to `primary`."""
@@ -492,9 +660,15 @@ class HoloAvatar:
         # ── aura ────────────────────────────────────────────────────────────
         ar = r * 1.95
         grad = QRadialGradient(cx, cy, ar)
-        grad.setColorAt(0.00, _c(primary, 34 + 66 * amp))
-        grad.setColorAt(0.38, _c(primary, 20 + 40 * amp))
-        grad.setColorAt(1.00, _c(primary, 0))
+        if self.vision:
+            rim_col = _blend(QColor(150, 42, 68), primary, 110)
+            grad.setColorAt(0.00, _c(rim_col, 26 + 52 * amp))
+            grad.setColorAt(0.40, _c(primary, 14 + 30 * amp))
+            grad.setColorAt(1.00, _c(primary, 0))
+        else:
+            grad.setColorAt(0.00, _c(primary, 34 + 66 * amp))
+            grad.setColorAt(0.38, _c(primary, 20 + 40 * amp))
+            grad.setColorAt(1.00, _c(primary, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(grad))
         p.drawEllipse(QRectF(cx - ar, cy - ar, ar * 2, ar * 2))
@@ -506,10 +680,21 @@ class HoloAvatar:
         xs = cx + verts[:, 0] * k
         ys = cy - verts[:, 1] * k
 
-        if self.shaded:
+        # Forward seam curves need 3D positions & normals to project smoothly
+        self._verts_last = verts
+        self._paint_ears_r = (cx, cy, r)
+        if self.vision and self.shaded:
+            self._paint_ears(p, cx, cy, r, far_only=True, amp=amp)
             self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp)
-        self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp)
-        self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
+            self._paint_ears(p, cx, cy, r, far_only=False, amp=amp)
+            self._paint_vision_seams(p, cx, cy, r, norms, verts, amp)
+            self._paint_gem(p, cx, cy, r, amp)
+            self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
+        else:
+            if self.shaded:
+                self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp)
+            self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp)
+            self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
 
     def _paint_surface(self, p: QPainter, xs, ys, norms, verts,
                        primary: QColor, bg: QColor, amp: float) -> None:
@@ -532,7 +717,7 @@ class HoloAvatar:
         nz = fn[:, 2]
         area = np.abs((xs[b] - xs[a]) * (ys[c] - ys[a])
                       - (xs[c] - xs[a]) * (ys[b] - ys[a]))
-        vis = np.flatnonzero((nz > 0.015) & (area > 3.0))
+        vis = np.flatnonzero((nz > 0.015) & (area > (0.12 if self.vision else 3.0)))
         if vis.size == 0:
             return
         fn = fn[vis]
@@ -542,38 +727,188 @@ class HoloAvatar:
         bx, by = xs[b][vis], ys[b][vis]
         cxx, cyy = xs[c][vis], ys[c][vis]
 
-        # A rim term for the glass edge plus a key light high on the left. The
-        # light leans off-axis on purpose: weight it towards the camera and
-        # every front-facing facet returns the same value, which is a flat mask.
-        fres = np.clip(1.0 - nz, 0.0, 2.0) ** 1.7
-        lam = np.clip(fn[:, 0] * -0.55 + fn[:, 1] * 0.50 + nz * 0.52, 0.0, 1.0)
-        bright = 0.26 + 0.20 * fres + 0.66 * lam ** 1.05
-        bright *= (self._fade[a][vis] + self._fade[b][vis] + self._fade[c][vis]) / 3.0
-        bright *= 0.88 + 0.24 * amp
+        if self.vision:
+            # Blend flat facet normal with averaged vertex normal for smooth sculpted surfaces
+            # while retaining subtle anatomical relief around the nose & lips.
+            vn = ref[vis]
+            vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
+            sn = 0.42 * fn + 0.58 * vn
+            sn /= np.maximum(np.linalg.norm(sn, axis=1, keepdims=True), 1e-9)
+            snz = np.clip(sn[:, 2], 0.0, 1.0)
+            fres = np.clip(1.0 - snz, 0.0, 2.0) ** 1.7
+            lam = np.clip(sn[:, 0] * -0.52 + sn[:, 1] * 0.48 + snz * 0.58, 0.0, 1.0)
+            h_dot = np.clip(sn[:, 0] * -0.20 + sn[:, 1] * 0.22 + snz * 0.95, 0.0, 1.0)
+            is_slate = self._tri_mat[vis] == 1
+            spec = np.where(is_slate, h_dot ** 14 * 0.44, h_dot ** 10 * 0.22)
+            bright = 0.22 + 0.14 * fres + 0.58 * (lam ** 1.05) + spec
+            bright *= (self._fade[a][vis] + self._fade[b][vis] + self._fade[c][vis]) / 3.0
+            bright *= 0.94 + 0.12 * amp
+        else:
+            fres = np.clip(1.0 - nz, 0.0, 2.0) ** 1.7
+            lam = np.clip(fn[:, 0] * -0.55 + fn[:, 1] * 0.50 + nz * 0.52, 0.0, 1.0)
+            bright = 0.26 + 0.20 * fres + 0.66 * lam ** 1.05
+            bright *= (self._fade[a][vis] + self._fade[b][vis] + self._fade[c][vis]) / 3.0
+            bright *= 0.88 + 0.24 * amp
 
         idx = np.clip((bright * _LUT_N).astype(np.int32), 0, _LUT_N - 1)
 
-        # Far facets first: the neck passes behind the jaw and the head is not
-        # convex around the chin.
-        # Sort far-to-near, but group first: neck facets all draw before head
-        # facets, because the two meshes interpenetrate and a pure depth sort
-        # interleaves them into a torn seam.
         fz = (verts[a, 2][vis] + verts[b, 2][vis] + verts[c, 2][vis]) * (1.0 / 3.0)
         order = np.argsort(self._fgroup[vis] * 1000.0 + fz, kind="stable")
         tris = np.stack([ax, ay, bx, by, cxx, cyy], axis=1)[order].tolist()
         shade = idx[order].tolist()
-        lut = self._lut(bg, primary)
 
-        # Aliased fills: adjacent antialiased polygons leave hairline seams, and
-        # the interior of a tiled surface has no silhouette worth smoothing —
-        # the antialiased wireframe drawn afterwards covers the outline.
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setPen(Qt.PenStyle.NoPen)
-        for q, sh in zip(tris, shade):
-            p.setBrush(lut[sh])
-            p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
-                                     QPointF(q[4], q[5])]))
+        if self.vision:
+            lut_skin, lut_slate = self._vision_luts(bg, primary)
+            mats = (self._tri_mat[vis][order] == 1).tolist()
+            for q, sh, is_arm in zip(tris, shade, mats):
+                p.setBrush(lut_slate[sh] if is_arm else lut_skin[sh])
+                p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
+                                         QPointF(q[4], q[5])]))
+        else:
+            lut = self._lut(bg, primary)
+            for q, sh in zip(tris, shade):
+                p.setBrush(lut[sh])
+                p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
+                                         QPointF(q[4], q[5])]))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    def _paint_ears(self, p: QPainter, cx: float, cy: float, r: float,
+                    far_only: bool, amp: float) -> None:
+        """Draw metallic slate-teal ear pods foreshortened by the head yaw."""
+        m = self._rot_m
+        ears = self._ear_pos0 @ m.T
+        norms = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32) @ m.T
+        for i in range(2):
+            nz = float(norms[i, 2])
+            if far_only and nz >= -0.05:
+                continue
+            if (not far_only) and nz < -0.05:
+                continue
+            vx, vy, vz = float(ears[i, 0]), float(ears[i, 1]), float(ears[i, 2])
+            w = max(0.35, _CAM_D - vz)
+            k = (_CAM_D / w) * r
+            px = cx + vx * k
+            py = cy - vy * k
+            rx = max(3.0, abs(nz) * 0.145 * k + 0.03 * k)
+            ry = 0.155 * k
+
+            p.save()
+            p.translate(px, py)
+            p.rotate(math.degrees(-self._pitch) * (1.0 if i == 1 else -1.0) * 0.35)
+            # Outer slate metallic disc
+            grad = QLinearGradient(-rx, -ry, rx, ry)
+            grad.setColorAt(0.0, QColor(98, 124, 126))
+            grad.setColorAt(0.5, QColor(56, 75, 76))
+            grad.setColorAt(1.0, QColor(24, 34, 36))
+            p.setPen(QPen(QColor(186, 158, 102, 165), 1.1))
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(QRectF(-rx, -ry, rx * 2, ry * 2), rx * 0.72, ry * 0.52)
+            # Inner mechanical recess
+            irx, iry = rx * 0.56, ry * 0.58
+            p.setPen(QPen(QColor(22, 32, 34), 1.0))
+            p.setBrush(QBrush(QColor(34, 48, 50)))
+            p.drawEllipse(QRectF(-irx, -iry, irx * 2, iry * 2))
+            p.restore()
+
+    def _paint_vision_seams(self, p: QPainter, cx: float, cy: float, r: float,
+                            norms, verts, amp: float) -> None:
+        """Smooth projected 3D gold armor seams and subtle cybernetic panel lines."""
+        gold_a = int(min(242, 185 + 45 * amp))
+        pen_groove = QPen(QColor(22, 16, 18, 195), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pen_gold = QPen(QColor(224, 198, 138, gold_a), 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pen_subtle = QPen(QColor(54, 14, 22, 150), 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for v_idx, v_w, style in self._vcurves:
+            pts3 = (verts[v_idx] * v_w[:, :, None]).sum(axis=1)
+            nrms = (norms[v_idx] * v_w[:, :, None]).sum(axis=1)
+            nrms /= np.maximum(np.linalg.norm(nrms, axis=1, keepdims=True), 1e-6)
+            pts3 = pts3 + nrms * 0.010
+
+            w = np.maximum(_CAM_D - pts3[:, 2], 0.35)
+            k = (_CAM_D / w) * r
+            px = cx + pts3[:, 0] * k
+            py = cy - pts3[:, 1] * k
+            nz = nrms[:, 2]
+
+            segs: list[QLineF] = []
+            for i in range(len(px) - 1):
+                if nz[i] > 0.02 and nz[i + 1] > 0.02:
+                    segs.append(QLineF(float(px[i]), float(py[i]), float(px[i + 1]), float(py[i + 1])))
+            if not segs:
+                continue
+
+            if style == "gold":
+                p.setPen(pen_groove)
+                p.drawLines(segs)
+                p.setPen(pen_gold)
+                p.drawLines(segs)
+            else:
+                p.setPen(pen_subtle)
+                p.drawLines(segs)
+
+    def _paint_gem(self, p: QPainter, cx: float, cy: float, r: float, amp: float) -> None:
+        """Glowing forehead Mind Stone seated in a sculpted gold bezel."""
+        m = self._rot_m
+        gpos = self._gem_pos0 @ m.T
+        gnorm = np.array([0.0, 0.24, 0.97], dtype=np.float32) @ m.T
+        if float(gnorm[2]) <= 0.12:
+            return
+        w = max(0.35, _CAM_D - float(gpos[2]))
+        k = (_CAM_D / w) * r
+        gx = cx + float(gpos[0]) * k
+        gy = cy - float(gpos[1]) * k
+        fore = max(0.20, float(gnorm[2]))
+        gw = 0.068 * k * fore
+        gh = 0.105 * k
+
+        # Radial Mind Stone aura
+        aura_r = gh * (2.5 + 1.1 * amp)
+        ag = QRadialGradient(gx, gy, aura_r)
+        ag.setColorAt(0.0, QColor(255, 240, 140, int(135 + 85 * amp)))
+        ag.setColorAt(0.38, QColor(255, 198, 70, int(55 + 50 * amp)))
+        ag.setColorAt(1.0, QColor(255, 180, 40, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(ag))
+        p.drawEllipse(QPointF(gx, gy), aura_r, aura_r * 0.72)
+
+        # Gold kite bezel
+        bw, bh = gw * 1.32, gh * 1.24
+        bezel = QPolygonF([
+            QPointF(gx, gy - bh),
+            QPointF(gx + bw, gy - bh * 0.18),
+            QPointF(gx + bw * 0.72, gy + bh * 0.65),
+            QPointF(gx, gy + bh),
+            QPointF(gx - bw * 0.72, gy + bh * 0.65),
+            QPointF(gx - bw, gy - bh * 0.18),
+        ])
+        p.setPen(QPen(QColor(46, 22, 16, 180), 1.0))
+        p.setBrush(QBrush(QColor(198, 170, 108)))
+        p.drawPolygon(bezel)
+
+        # Inner glowing Mind Stone diamond
+        gem = QPolygonF([
+            QPointF(gx, gy - gh),
+            QPointF(gx + gw, gy - gh * 0.15),
+            QPointF(gx + gw * 0.65, gy + gh * 0.58),
+            QPointF(gx, gy + gh),
+            QPointF(gx - gw * 0.65, gy + gh * 0.58),
+            QPointF(gx - gw, gy - gh * 0.15),
+        ])
+        cg = QRadialGradient(gx, gy - gh * 0.1, gh * 1.1)
+        cg.setColorAt(0.0, QColor(255, 253, 220))
+        cg.setColorAt(0.55, QColor(255, 214, 78))
+        cg.setColorAt(1.0, QColor(218, 146, 28))
+        p.setPen(QPen(QColor(255, 245, 185, 200), 0.9))
+        p.setBrush(QBrush(cg))
+        p.drawPolygon(gem)
+
+        # Subtle horizontal optical lens flare
+        fl_w = gh * (1.8 + 0.9 * amp)
+        p.setPen(QPen(QColor(255, 244, 178, int(90 + 90 * amp)), 1.2))
+        p.drawLine(QLineF(gx - fl_w, gy, gx + fl_w, gy))
 
     def _paint_wire(self, p: QPainter, xs, ys, norms, verts,
                     primary: QColor, bg: QColor, amp: float) -> None:
@@ -657,59 +992,118 @@ class HoloAvatar:
             poly = QPolygonF([QPointF(float(a), float(b)) for a, b in zip(ex, ey)])
 
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(_blend(bg, primary, 22)))       # socket shadow
-            p.drawPolygon(poly)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(_c(primary, 210 * face), 1.3))      # lid line
-            p.drawPolygon(poly)
+            if self.vision:
+                p.setBrush(QBrush(QColor(210, 224, 232, int(235 * face))))  # pale sclera
+                p.drawPolygon(poly)
+                if vis > 0.25:
+                    br = poly.boundingRect()
+                    gx = br.center().x() + self._gaze[0] * br.width() * 0.16
+                    gy = br.center().y() + self._gaze[1] * br.height() * 0.20
+                    cpt = QPointF(gx, gy)
+                    rad = min(br.height() * 0.68, br.width() * 0.22)
+                    p.setClipPath(self._poly_path(poly))
+                    # Pale ice-blue synthetic iris with crisp dark limbus & pupil
+                    p.setPen(QPen(QColor(46, 108, 138, int(210 * face * vis)), 1.0))
+                    p.setBrush(QBrush(QColor(140, 212, 240, int((225 + 25 * amp) * face * vis))))
+                    p.drawEllipse(cpt, rad, rad * vis)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(QColor(12, 22, 30, int(245 * face * vis))))
+                    p.drawEllipse(cpt, rad * 0.42, rad * 0.42 * vis)
+                    # Specular eye catchlight
+                    p.setBrush(QBrush(QColor(255, 255, 255, int(235 * face * vis))))
+                    p.drawEllipse(QPointF(gx - rad * 0.28, gy - rad * 0.28 * vis),
+                                  max(1.0, rad * 0.17), max(1.0, rad * 0.17 * vis))
+                    p.setClipping(False)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(54, 14, 24, int(225 * face)), 1.5))
+                p.drawPolygon(poly)
+            else:
+                p.setBrush(QBrush(_blend(bg, primary, 22)))       # socket shadow
+                p.drawPolygon(poly)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(_c(primary, 210 * face), 1.3))      # lid line
+                p.drawPolygon(poly)
 
-            if vis > 0.35:
-                br = poly.boundingRect()
-                gx = br.center().x() + self._gaze[0] * br.width() * 0.16
-                gy = br.center().y() + self._gaze[1] * br.height() * 0.20
-                cpt = QPointF(gx, gy)
-                rad = min(br.height() * 0.62, br.width() * 0.20)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QBrush(_c(accent, (70 + 60 * amp) * face * vis)))
-                p.drawEllipse(cpt, rad, rad * vis)            # iris
-                p.setBrush(QBrush(_c(accent, 245 * face * vis)))
-                p.drawEllipse(cpt, rad * 0.42, rad * 0.42 * vis)   # pupil
+                if vis > 0.35:
+                    br = poly.boundingRect()
+                    gx = br.center().x() + self._gaze[0] * br.width() * 0.16
+                    gy = br.center().y() + self._gaze[1] * br.height() * 0.20
+                    cpt = QPointF(gx, gy)
+                    rad = min(br.height() * 0.62, br.width() * 0.20)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(_c(accent, (70 + 60 * amp) * face * vis)))
+                    p.drawEllipse(cpt, rad, rad * vis)            # iris
+                    p.setBrush(QBrush(_c(accent, 245 * face * vis)))
+                    p.drawEllipse(cpt, rad * 0.42, rad * 0.42 * vis)   # pupil
 
         # ── brows ───────────────────────────────────────────────────────────
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(_c(primary, 150 * face), 1.7))
-        for key in ("brow_l", "brow_r"):
-            idx = lm[key]
-            p.drawPolyline(self._ring(xs, ys, idx))
+        if self.vision:
+            p.setPen(QPen(QColor(68, 15, 28, int(135 * face)), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for key in ("brow_l", "brow_r"):
+                idx = lm[key][1:-1] if len(lm[key]) > 3 else lm[key]
+                p.drawPolyline(self._ring(xs, ys, idx))
+        else:
+            p.setPen(QPen(_c(primary, 150 * face), 1.7))
+            for key in ("brow_l", "brow_r"):
+                idx = lm[key]
+                p.drawPolyline(self._ring(xs, ys, idx))
 
         # ── mouth ───────────────────────────────────────────────────────────
         inner = self._ring(xs, ys, lm["lips_in"])
+        outer = self._ring(xs, ys, lm["lips_out"])
         open_h = inner.boundingRect().height()
 
-        p.setPen(Qt.PenStyle.NoPen)
-        if self._mouth > 0.02:
-            # The cavity is dark but never pure black — a black oval on a glowing
-            # head reads as a hole, not a mouth. Tinting it with the theme keeps
-            # it part of the hologram.
-            p.setBrush(QBrush(_blend(bg, primary, 16 + 26 * self._mouth)))
+        if self.vision:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(134, 36, 58, int(235 * face))))
+            p.drawPolygon(outer)
+            if self._mouth > 0.02:
+                p.setBrush(QBrush(QColor(34, 8, 15, int(245 * face))))
+                p.drawPolygon(inner)
+
+                ux = xs[self._lip_up]
+                uy = ys[self._lip_up]
+                if len(ux) > 4:
+                    ux, uy = ux[2:-2], uy[2:-2]
+                th = open_h * 0.27
+                taper = [math.sin(math.pi * (i + 0.5) / max(1, len(ux))) for i in range(len(ux))]
+                pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
+                pts += [QPointF(float(x), float(y) + th * tp)
+                        for x, y, tp in zip(ux[::-1], uy[::-1], taper[::-1])]
+                p.setBrush(QBrush(QColor(228, 212, 216, int((185 + 55 * self._mouth) * face))))
+                p.drawPolygon(QPolygonF(pts))
+
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(68, 16, 28, int((195 + 45 * self._mouth) * face)), 1.35))
             p.drawPolygon(inner)
+            p.setPen(QPen(QColor(82, 20, 36, int(115 * face)), 1.0))
+            p.drawPolygon(outer)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            if self._mouth > 0.02:
+                p.setBrush(QBrush(_blend(bg, primary, 16 + 26 * self._mouth)))
+                p.drawPolygon(inner)
 
-            # Upper teeth: a bright strip hanging from the upper lip. It is the
-            # single cheapest thing that makes an open mouth look like speech.
-            ux, uy = xs[self._lip_up], ys[self._lip_up]
-            th = open_h * 0.30
-            pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
-            pts += [QPointF(float(x), float(y) + th)
-                    for x, y in zip(ux[::-1], uy[::-1])]
-            p.setBrush(QBrush(_blend(bg, primary, 150 + 60 * self._mouth)))
-            p.drawPolygon(QPolygonF(pts))
+                ux, uy = xs[self._lip_up], ys[self._lip_up]
+                th = open_h * 0.30
+                pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
+                pts += [QPointF(float(x), float(y) + th)
+                        for x, y in zip(ux[::-1], uy[::-1])]
+                p.setBrush(QBrush(_blend(bg, primary, 150 + 60 * self._mouth)))
+                p.drawPolygon(QPolygonF(pts))
 
-            # A warm pool at the back of the throat, strongest when wide open.
-            p.setBrush(QBrush(_c(accent, 40 * self._mouth * face)))
-            p.drawPolygon(inner)
+                p.setBrush(QBrush(_c(accent, 40 * self._mouth * face)))
+                p.drawPolygon(inner)
 
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(_c(primary, (150 + 70 * self._mouth) * face), 1.3))
-        p.drawPolygon(inner)                       # lip edge
-        p.setPen(QPen(_c(primary, 110 * face), 1.1))
-        p.drawPolygon(self._ring(xs, ys, lm["lips_out"]))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(_c(primary, (150 + 70 * self._mouth) * face), 1.3))
+            p.drawPolygon(inner)                       # lip edge
+            p.setPen(QPen(_c(primary, 110 * face), 1.1))
+            p.drawPolygon(outer)
+
+    @staticmethod
+    def _poly_path(poly: QPolygonF) -> QPainterPath:
+        path = QPainterPath()
+        path.addPolygon(poly)
+        return path

@@ -195,17 +195,17 @@ def get_hud_style() -> str:
     """Which centrepiece the HUD draws: the EVARIS star, the animated head, or the reactor core.
 
     Taste, not capability — all render in the same software painter and cost
-    about the same. Defaults to the EVARIS cosmic star; anyone who prefers the
-    animated face or 3-D reactor core can switch in ⚙ and the choice survives a
-    restart.
+    about the same. Defaults to the 3D animated head; anyone who prefers the
+    EVARIS cosmic star or 3-D reactor core can switch in ⚙ and the choice
+    survives a restart.
     """
-    v = str(load_api_keys().get("hud_style", "star")).strip().lower()
-    return v if v in HUD_STYLES else "star"
+    v = str(load_api_keys().get("hud_style", "face")).strip().lower()
+    return v if v in HUD_STYLES else "face"
 
 
 def save_hud_style(style: str) -> None:
     s = str(style or "").strip().lower()
-    _save_flag("hud_style", s if s in HUD_STYLES else "star")
+    _save_flag("hud_style", s if s in HUD_STYLES else "face")
 
 
 def get_ui_scale() -> float:

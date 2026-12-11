@@ -83,7 +83,7 @@ class HudCanvas(QWidget):
             from memory.config_manager import get_hud_style
             self.hud_style = get_hud_style()
         except Exception:
-            self.hud_style = "star"
+            self.hud_style = "face"
         self._core_phase = 0.0
 
         self._tick       = 0

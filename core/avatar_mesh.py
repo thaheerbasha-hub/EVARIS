@@ -260,6 +260,66 @@ def _check_landmarks(verts: np.ndarray) -> None:
     assert abs(lips[0]) < 0.5, "lips are not centred"
 
 
+def _subdivide_once(verts: np.ndarray, faces: np.ndarray,
+                    weights: list[np.ndarray], n_face: int, n_head: int):
+    """1-to-4 midpoint subdivision preserving original vertex indices 0..N-1.
+
+    Every landmark index in LANDMARKS stays identical; per-vertex rig weights
+    (jaw, brow, lips, fade) are linearly interpolated at edge midpoints.
+    Cranium and neck vertices receive a light smoothing pass so the silhouette
+    reads smoothly without losing measured facial anatomy.
+    """
+    n_orig = len(verts)
+    edge_mid: dict[tuple[int, int], int] = {}
+    new_verts = list(verts)
+    new_w = [list(w) for w in weights]
+    is_neck_v = list(np.arange(n_orig) >= n_head)
+
+    def midpoint(a: int, b: int) -> int:
+        key = (a, b) if a < b else (b, a)
+        idx = edge_mid.get(key)
+        if idx is not None:
+            return idx
+        idx = len(new_verts)
+        edge_mid[key] = idx
+        new_verts.append(0.5 * (verts[a] + verts[b]))
+        for wi, w in enumerate(weights):
+            new_w[wi].append(0.5 * (w[a] + w[b]))
+        is_neck_v.append(a >= n_head and b >= n_head)
+        return idx
+
+    new_faces = []
+    new_fgroup = []
+    for a, b, c in faces:
+        ab = midpoint(int(a), int(b))
+        bc = midpoint(int(b), int(c))
+        ca = midpoint(int(c), int(a))
+        is_head_tri = 0.0 if (a >= n_head and b >= n_head and c >= n_head) else 1.0
+        for tri in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)):
+            new_faces.append(tri)
+            new_fgroup.append(is_head_tri)
+
+    out_v = np.array(new_verts, dtype=np.float64)
+    out_f = np.array(new_faces, dtype=np.int64)
+    out_w = [np.array(w, dtype=np.float32) for w in new_w]
+    out_fg = np.array(new_fgroup, dtype=np.float32)
+    out_neck = np.array(is_neck_v, dtype=bool)
+
+    # Light Laplacian smooth on cranium & neck (never touch measured face vertices 0..n_face-1)
+    adj = collections.defaultdict(set)
+    for a, b, c in out_f:
+        adj[int(a)].update((int(b), int(c)))
+        adj[int(b)].update((int(a), int(c)))
+        adj[int(c)].update((int(a), int(b)))
+    smoothed = out_v.copy()
+    for i in range(n_face, len(out_v)):
+        nbrs = adj.get(i)
+        if nbrs:
+            avg = out_v[list(nbrs)].mean(axis=0)
+            smoothed[i] = out_v[i] * 0.62 + avg * 0.38
+    return smoothed, out_f, out_w, out_fg, out_neck
+
+
 def build_head() -> dict:
     """Assemble the full head. Called once; `get_head_mesh()` caches the result."""
     verts, faces = _load_obj(_OBJ)
@@ -315,15 +375,43 @@ def build_head() -> dict:
     lips *= np.clip(verts[:, 2] / 0.40, 0.0, 1.0)
     lips[n_head:] = 0.0
 
-    edges = _unique_edges(faces)[::_WIRE_STRIDE]
-
     # Neck and head interpenetrate, and a painter's-algorithm sort by triangle
     # depth interleaves them into a torn edge. Grouping fixes it: the neck is
     # always behind the head where they overlap, so draw every neck facet first.
-    face_group = (faces >= n_head).all(axis=1).astype(np.int32)   # 1 = neck
+    verts, faces, (jaw, brow, lips, fade), face_group, is_neck_v = _subdivide_once(
+        verts, faces, [jaw, brow, lips, fade], n_face, n_head
+    )
+
+    # Recompute smooth outward normals on the subdivided mesh.
+    outward = verts - np.array([0.0, verts[:n_head, 1].mean(), 0.0])
+    outward[is_neck_v] = verts[is_neck_v] - np.array([0.0, 0.0, _NECK_Z * scale])
+    outward[is_neck_v, 1] = 0.0
+    normals = _vertex_normals(verts, faces, outward)
+
+    # Vision material map per triangle (0 = crimson skin, 1 = metallic slate-teal armor).
+    tri_c = verts[faces].mean(axis=1)
+    tx, ty, tz = tri_c[:, 0], tri_c[:, 1], tri_c[:, 2]
+    ax = np.abs(tx)
+    tri_neck = is_neck_v[faces].all(axis=1)
+
+    # Cowl cap over crown & back of skull, dipping cleanly above the Mind Stone
+    hairline = 0.675 - 0.44 * (ax ** 2) + 0.025 * np.exp(-((ax / 0.14) ** 2))
+    is_cowl = ((ty > hairline) | (tz < -0.08 - 0.14 * np.maximum(0.0, 0.35 - ax))) & (~tri_neck)
+    # Temple-to-jaw metallic side plates swept behind the cheekbones
+    is_side_plate = (ax > 0.495 + 0.10 * ty) & (ty > -0.78) & (tz > -0.22) & (~tri_neck)
+    # Small slate chin tab at center bottom of chin
+    is_chin_plate = (ax < 0.12) & (ty < -0.86) & (ty > -1.03) & (tz > 0.24) & (~tri_neck)
+    # Neck armor: curved V-collar along sides, back, and lower collarbone
+    v_cut = -1.14 + 0.22 * np.abs(tx)
+    is_neck_armor = tri_neck & ((ty < v_cut) | (ax > 0.41) | (tz < 0.02))
+
+    tri_mat = (is_cowl | is_side_plate | is_chin_plate | is_neck_armor).astype(np.int32)
+
+    edges = _unique_edges(faces)[::_WIRE_STRIDE]
 
     return {
-        "face_group": np.ascontiguousarray(1 - face_group, dtype=np.float32),
+        "face_group": np.ascontiguousarray(face_group, dtype=np.float32),
+        "tri_mat": np.ascontiguousarray(tri_mat, dtype=np.int32),
         "brow": np.ascontiguousarray(brow, dtype=np.float32),
         "lips": np.ascontiguousarray(lips, dtype=np.float32),
         "lip_centre": np.ascontiguousarray(lip_c, dtype=np.float32),
