@@ -1244,6 +1244,8 @@ def test_shared_persona_memory_and_prompts():
               dummy._asst_name == "Vision"
               and vname_v == "Orus"
               and "Your name is Vision." in si_v
+              and "Shaik Thaheer" in si_v
+              and "Shaik Thaheer" in p_vis
               and f"{evaris_tag}: Noted, sir." in si_v,
               f"name={dummy._asst_name} voice={vname_v}")
 
@@ -1253,6 +1255,8 @@ def test_shared_persona_memory_and_prompts():
         check("EVARIS session switches identity back and keeps shared history",
               dummy._asst_name == evaris_tag
               and vname_e != "Orus"
+              and "Shaik Thaheer" in p_eva
+              and "Shaik Thaheer" in str(cfg_e.system_instruction)
               and "Vision: My name is Vision, sir." in str(cfg_e.system_instruction),
               f"name={dummy._asst_name} voice={vname_e}")
     finally:

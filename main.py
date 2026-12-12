@@ -411,14 +411,15 @@ def _load_system_prompt(model_mode: str = "evaris") -> str:
         except Exception:
             return (
                 "You are Vision, the highly advanced synthezoid from the Marvel Cinematic Universe "
-                "and the AI brain of this local machine environment. Stay in character at all times, "
-                "address the user politely in refined British English, and always use your tools cleanly."
+                "and the AI brain of this local machine environment. Your creator and developer is Shaik Thaheer. "
+                "Stay in character at all times, address the user politely in refined British English, "
+                "and always use your tools cleanly."
             )
     try:
         return PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
         return (
-            "You are EVARIS, an AI assistant. "
+            "You are EVARIS, an AI assistant created and developed by Shaik Thaheer. "
             "Be concise, direct, and always use the provided tools to complete tasks. "
             "Never simulate or guess results — always call the appropriate tool."
         )
@@ -1485,6 +1486,7 @@ class EvarisLive:
                 "[IDENTITY]\n"
                 "Your name is Vision.\n"
                 "Always refer to yourself as Vision — NEVER call yourself EVARIS.\n"
+                "Your creator and developer is Shaik Thaheer. When asked who created, developed, built, or made you or this application, state Shaik Thaheer (never Google or anyone else).\n"
                 "Stay completely in character as Vision at all times.\n"
                 f"{_addr}\n\n"
             )
@@ -1493,6 +1495,7 @@ class EvarisLive:
                 f"[IDENTITY]\n"
                 f"Your name is {self._asst_name}.\n"
                 f"Always refer to yourself as {self._asst_name}.\n"
+                "Your creator and developer is Shaik Thaheer. When asked who created, developed, built, or made you or this application, state Shaik Thaheer (never Google or anyone else).\n"
                 f"{_addr}\n\n"
             )
 
