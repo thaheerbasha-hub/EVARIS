@@ -1270,11 +1270,128 @@ def test_shared_persona_memory_and_prompts():
             hist_path.unlink(missing_ok=True)
 
 
+def test_image_generation_tool():
+    import io
+    import shutil
+    import tempfile
+    from PIL import Image
+    from core import gemini as cg
+    from core.action_loader import discover_actions, strip_meta
+    from providers import schema
+    from actions import image_generator as ig
+
+    section("[23] Image generation tool discovery, Nano Banana PNG output, and prompts")
+
+    base = Path(__file__).resolve().parent.parent
+    reg = discover_actions(base / "actions", logger=lambda _m: None)
+    check("generate_image discovered and registered by action_loader",
+          reg.has("generate_image"))
+    check("generate_image included in CORE_TOOLS schema",
+          "generate_image" in schema.CORE_TOOLS)
+
+    decls = reg.get_tool_declarations()
+    img_decl = next((d for d in decls if d.get("name") == "generate_image"), None)
+    clean_decls = strip_meta([img_decl]) if img_decl else []
+    check("strip_meta removes internal keys before Gemini Live config",
+          bool(clean_decls) and "tier" not in clean_decls[0] and "brief" not in clean_decls[0])
+    kept = schema.budget(decls, max_tools=8, max_chars=9000)
+    check("generate_image survives tight local tool budget",
+          any(d.get("name") == "generate_image" for d in kept))
+
+    p_eva = (base / "core" / "prompt.txt").read_text(encoding="utf-8")
+    p_vis = (base / "core" / "prompt_vision.txt").read_text(encoding="utf-8")
+    check("both EVARIS and Vision prompts document generate_image",
+          "generate_image" in p_eva and "generate_image" in p_vis)
+
+    # Mock Nano Banana response returning JPEG bytes -> verified saved as PNG & displayed
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (0, 212, 255)).save(buf, format="JPEG")
+    fake_jpeg = buf.getvalue()
+
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config=None):
+            calls.append((model, contents, config))
+            part = type("P", (), {
+                "inline_data": type("D", (), {"data": fake_jpeg, "mime_type": "image/jpeg"})(),
+                "text": None,
+            })()
+            cand = type("C", (), {"content": type("Cnt", (), {"parts": [part]})()})()
+            return type("Resp", (), {"candidates": [cand], "text": ""})()
+
+    class FakeClient:
+        def __init__(self):
+            self.models = FakeModels()
+
+    class FakePlayer:
+        def __init__(self):
+            self.shown = []
+            self.logs = []
+        def show_image(self, path, title=""):
+            self.shown.append((path, title))
+        def write_log(self, msg):
+            self.logs.append(msg)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="evaris_img_test_"))
+    tmp_outputs = tmp_root / "nested" / "outputs"
+    orig_client = cg.client
+    orig_key = ig._resolve_api_key
+    try:
+        cg.client = lambda timeout_ms=90000, key="": FakeClient()
+        ig._resolve_api_key = lambda: "test-gemini-key-placeholder"
+
+        fp = FakePlayer()
+        res1 = ig.generate_image(
+            "cyberpunk neon lotus",
+            aspect_ratio="16:9",
+            output_dir=tmp_outputs,
+            player=fp,
+        )
+        check("direct generate_image(prompt) succeeds cleanly",
+              "status=done" in res1 and "action=generate_image" in res1, res1)
+        check("outputs directory created and non-PNG converted to real PNG file",
+              tmp_outputs.is_dir() and len(list(tmp_outputs.glob("*.png"))) == 1)
+
+        saved_png = next(tmp_outputs.glob("*.png"))
+        check("saved PNG starts with valid PNG header",
+              saved_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n")
+        check("player.show_image opened generated PNG on HUD",
+              len(fp.shown) == 1 and Path(fp.shown[0][0]) == saved_png, str(fp.shown))
+        check("Nano Banana model + ImageConfig aspect_ratio passed to SDK",
+              len(calls) == 1
+              and calls[0][0] == ig.NANO_BANANA_MODELS[0]
+              and getattr(calls[0][2].image_config, "aspect_ratio", None) == "16:9",
+              str(calls[0] if calls else None))
+
+        # Verify dispatch through ActionRegistry (tool handler convention)
+        orig_outputs_fn = ig._outputs_dir
+        ig._outputs_dir = lambda custom_dir=None: orig_outputs_fn(tmp_outputs)
+        try:
+            res2 = reg.run("generate_image", {"prompt": "celestial observatory"}, ctx={"player": fp})
+        finally:
+            ig._outputs_dir = orig_outputs_fn
+        check("action_loader dispatch runs generate_image cleanly",
+              "status=done" in res2 and len(list(tmp_outputs.glob("*.png"))) == 2
+              and len(fp.shown) == 2,
+              res2)
+
+        ig._resolve_api_key = lambda: ""
+        res_nokey = ig.generate_image("test missing key", output_dir=tmp_outputs, open_image=False)
+        check("missing API key fails gracefully",
+              "status=failed" in res_nokey, res_nokey)
+    finally:
+        cg.client = orig_client
+        ig._resolve_api_key = orig_key
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 async def main() -> int:
     print("providers self-test")
-    # Run non-GUI persona/memory test before Qt tests so sounddevice & Qt init stay isolated cleanly
+    # Run non-GUI persona/memory/action tests before Qt tests so sounddevice & Qt init stay isolated cleanly
     test_shared_persona_memory_and_prompts()
+    test_image_generation_tool()
     await test_real_caller_shapes()
     await test_taskgroup_and_tool_loop()
     await test_full_stack_over_http()

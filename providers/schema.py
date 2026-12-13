@@ -87,6 +87,7 @@ CORE_TOOLS: tuple[str, ...] = (
     "browser_control",
     "web_search",
     "screen_process",
+    "generate_image",
     "save_memory",
     "recall_memory",
     "undo",
