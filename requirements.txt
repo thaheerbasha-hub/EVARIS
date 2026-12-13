@@ -103,6 +103,8 @@ pynvml                       # system_monitor + the HUD's GPU meter (NVIDIA)
 #   pip install pydub        # file_processor: audio metadata and conversion
 #                            #   (also needs ffmpeg on PATH for most formats)
 #   pip install mediapipe    # pushup_counter: elbow-angle rep detection
+#   # Local free 2D/3D image & mesh generation (with CUDA PyTorch):
+#   #   pip install diffusers accelerate transformers trimesh scikit-image rembg einops omegaconf
 
 # ── Optional: running the assistant on your own models ───────────────────────
 # ⚙ → ENGINE & PROVIDERS lets you replace Gemini Live with your own speech

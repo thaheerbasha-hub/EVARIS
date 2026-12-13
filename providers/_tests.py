@@ -1438,12 +1438,153 @@ def test_image_generation_tool():
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def test_3d_model_generation_tool():
+    import numpy as np
+    import shutil
+    import tempfile
+    import torch
+    import trimesh
+    from PIL import Image
+    from core.action_loader import discover_actions, strip_meta
+    from providers import schema
+    from tsr.models.isosurface import MarchingCubeHelper
+    from actions import image_generator as ig
+    from actions import model_3d_generator as m3d
+
+    section("[24] 3D model generation (TripoSR) tool, marching cubes, and GLB pipeline")
+
+    base = Path(__file__).resolve().parent.parent
+    reg = discover_actions(base / "actions", logger=lambda _m: None)
+    check("generate_3d_model discovered and registered by action_loader",
+          reg.has("generate_3d_model"))
+    check("generate_3d_model included in CORE_TOOLS schema",
+          "generate_3d_model" in schema.CORE_TOOLS)
+
+    decls = reg.get_tool_declarations()
+    m3_decl = next((d for d in decls if d.get("name") == "generate_3d_model"), None)
+    clean = strip_meta([m3_decl]) if m3_decl else []
+    check("strip_meta keeps generate_3d_model clean for Gemini Live",
+          bool(clean) and "tier" not in clean[0] and "brief" not in clean[0])
+
+    p_eva = (base / "core" / "prompt.txt").read_text(encoding="utf-8")
+    p_vis = (base / "core" / "prompt_vision.txt").read_text(encoding="utf-8")
+    check("both EVARIS and Vision prompts document generate_3d_model",
+          "generate_3d_model" in p_eva and "generate_3d_model" in p_vis)
+
+    # Verify scikit-image MarchingCubeHelper preserves exact XYZ alignment and positive outward winding
+    helper = MarchingCubeHelper(resolution=40)
+    g = helper.grid_vertices
+    center = torch.tensor([0.35, 0.55, 0.70])
+    v, f = helper(torch.linalg.norm(g - center, dim=-1) - 0.16)
+    sphere = trimesh.Trimesh(vertices=v.numpy(), faces=f.numpy())
+    check("MarchingCubeHelper outputs centered positive-volume outward mesh",
+          np.allclose(sphere.vertices.mean(axis=0), [0.35, 0.55, 0.70], atol=0.03)
+          and float(sphere.volume) > 0.0,
+          f"mean={sphere.vertices.mean(axis=0)} vol={sphere.volume}")
+
+    class FakePlayer:
+        def __init__(self):
+            self.models = []
+            self.logs = []
+        def show_3d_model(self, path, title=""):
+            self.models.append((path, title))
+        def write_log(self, msg):
+            self.logs.append(msg)
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="evaris_3d_test_"))
+    tmp_out = tmp_root / "outputs"
+    sample_png = tmp_root / "input_cube.png"
+    Image.new("RGB", (64, 64), (180, 60, 40)).save(sample_png, format="PNG")
+
+    orig_run = m3d._run_triposr
+    orig_img = ig.generate_image
+    seen_inputs = []
+    try:
+        def _fake_triposr(img_path, resolution=256):
+            seen_inputs.append((Path(img_path).exists(), resolution))
+            box = trimesh.creation.icosphere(subdivisions=2, radius=0.6)
+            box.visual.vertex_colors = np.tile([80, 180, 255, 255], (len(box.vertices), 1))
+            return box
+
+        def _fake_img(prompt="", *, output_dir=None, **_kw):
+            out = Path(output_dir or tmp_out) / "ref.png"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (64, 64), (200, 180, 60)).save(out, format="PNG")
+            return f"status=done action=generate_image path={out}"
+
+        m3d._run_triposr = _fake_triposr
+        ig.generate_image = _fake_img
+        fp = FakePlayer()
+
+        # 1. Text-to-3D -> exports GLB & opens interactive preview via show_3d_model
+        r_txt = m3d.generate_3d_model("a red medieval knight helmet", output_dir=tmp_out, player=fp)
+        check("text-to-3d generates valid .glb mesh and opens HUD viewer",
+              "status=done" in r_txt and len(fp.models) == 1
+              and Path(fp.models[0][0]).suffix == ".glb"
+              and Path(fp.models[0][0]).is_file(),
+              r_txt)
+
+        # 2. Image-to-3D (.obj) via ActionRegistry
+        orig_od = m3d._outputs_dir
+        m3d._outputs_dir = lambda custom_dir=None: orig_od(tmp_out)
+        try:
+            r_img = reg.run(
+                "generate_3d_model",
+                {"prompt": "voxel shield", "image_path": str(sample_png), "format": "obj"},
+                ctx={"player": fp},
+            )
+        finally:
+            m3d._outputs_dir = orig_od
+        check("image-to-3d via ActionRegistry exports .obj cleanly",
+              "status=done" in r_img and len(fp.models) == 2
+              and Path(fp.models[1][0]).suffix == ".obj"
+              and seen_inputs[-1][0] is True,
+              r_img)
+    finally:
+        m3d._run_triposr = orig_run
+        ig.generate_image = orig_img
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def test_3d_hud_viewer_widget():
+    import numpy as np
+    import tempfile
+    import trimesh
+    from PyQt6.QtWidgets import QApplication
+    from gui.viewer_3d import MeshPreviewCanvas, load_mesh_arrays
+
+    print("\n[25] Interactive 3D HUD viewer (load_mesh_arrays & MeshPreviewCanvas)")
+    _app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="evaris_3d_ui_"))
+    glb_path = tmp / "sphere.glb"
+    try:
+        mesh = trimesh.creation.icosphere(subdivisions=1, radius=0.7)
+        mesh.visual.vertex_colors = np.tile([0, 212, 255, 255], (len(mesh.vertices), 1))
+        mesh.export(str(glb_path))
+
+        pos, nrm, col = load_mesh_arrays(glb_path)
+        check("load_mesh_arrays normalizes GLB triangles cleanly",
+              pos.ndim == 2 and pos.shape[1] == 3 and nrm.shape == pos.shape and col.shape == pos.shape)
+
+        canvas = MeshPreviewCanvas()
+        n_faces = canvas.load_mesh(glb_path)
+        canvas.resize(400, 320)
+        canvas.repaint()
+        canvas.clear_mesh()
+        check("MeshPreviewCanvas loads, renders, and cleans up cleanly",
+              n_faces == len(mesh.faces), f"faces={n_faces}")
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 async def main() -> int:
     print("providers self-test")
     # Run non-GUI persona/memory/action tests before Qt tests so sounddevice & Qt init stay isolated cleanly
     test_shared_persona_memory_and_prompts()
     test_image_generation_tool()
+    test_3d_model_generation_tool()
     await test_real_caller_shapes()
     await test_taskgroup_and_tool_loop()
     await test_full_stack_over_http()
@@ -1465,6 +1606,7 @@ async def main() -> int:
     test_panel_settings_survive()
     test_short_term_history_retention()
     test_character_models_and_voice_routing()
+    test_3d_hud_viewer_widget()
 
     print(f"\n{'=' * 56}")
     print(f"{_ok} passed, {_fail} failed")

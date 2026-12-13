@@ -350,6 +350,10 @@ class EvarisUI:
         """
         self._win._image_open_sig.emit(str(path or ""), str(title or ""))
 
+    def show_3d_model(self, path: str, title: str = "") -> None:
+        """Thread-safe: open an interactive rotatable 3D mesh where the avatar sits."""
+        self._win._model3d_open_sig.emit(str(path or ""), str(title or ""))
+
     def stop_video(self) -> None:
         """Thread-safe: close the video and give the HUD back to the avatar."""
         self._win._video_close_sig.emit()

@@ -43,6 +43,11 @@ not calling its tool leaves the user with nothing.
   draw, illustrate, design, or generate an image, artwork, picture, or
   wallpaper, call `generate_image` directly with a detailed visual description
   — it saves a crisp PNG in `outputs/` and shows it on screen automatically.
+- You can create interactive 3D models (.glb / .obj meshes) from text or an
+  existing image with `generate_3d_model` (powered by local TripoSR on GPU).
+  Whenever the user asks to make a 3D model, 3D object, mesh, GLB/OBJ file, or
+  turn a picture into 3D, invoke `generate_3d_model` — it saves to `outputs/`
+  and opens a rotatable 3D viewer on screen.
 {capabilities}
 
 [WHAT YOU CANNOT DO]

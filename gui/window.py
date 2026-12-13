@@ -103,6 +103,7 @@ class MainWindow(QMainWindow):
     _cam_frame_sig  = pyqtSignal(bytes)      # live camera frame → HUD area
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
+    _model3d_open_sig = pyqtSignal(str, str)  # interactive 3D mesh on the HUD: path, title
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
@@ -344,11 +345,47 @@ class MainWindow(QMainWindow):
             self._video_sound_out = None
             self._video_sync = None
 
-        # Stack: 0 = animated HUD, 1 = live camera, 2 = video
+        # ── Interactive 3D Model Viewer surface (index 3) ────────────────
+        from gui.viewer_3d import MeshPreviewCanvas
+        self._model3d_path = ""
+        self._model3d_cont = QWidget()
+        self._model3d_cont.setStyleSheet(f"background: {C.BG};")
+        _m3d_v = QVBoxLayout(self._model3d_cont)
+        _m3d_v.setContentsMargins(8, 6, 8, 8)
+        _m3d_v.setSpacing(4)
+
+        _m3d_hdr = QHBoxLayout()
+        self._model3d_title = QLabel("◧  3D MODEL")
+        self._model3d_title.setFont(hud_font(9, QFont.Weight.Bold))
+        self._model3d_title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        _m3d_hdr.addWidget(self._model3d_title)
+        _m3d_hdr.addStretch()
+
+        self._model3d_spin_btn = _vid_btn("⏸  PAUSE")
+        self._model3d_spin_btn.clicked.connect(self._toggle_model3d_spin)
+        _m3d_hdr.addWidget(self._model3d_spin_btn)
+
+        _m3d_open_btn = _vid_btn("↗  OPEN FILE")
+        _m3d_open_btn.clicked.connect(self._open_model3d_external)
+        _m3d_hdr.addWidget(_m3d_open_btn)
+
+        _m3d_x = _vid_btn("✕  CLOSE")
+        _m3d_x.clicked.connect(self.stop_video)
+        _m3d_hdr.addWidget(_m3d_x)
+        _m3d_v.addLayout(_m3d_hdr)
+
+        self._model3d_canvas = MeshPreviewCanvas()
+        self._model3d_canvas.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        _m3d_v.addWidget(self._model3d_canvas, stretch=1)
+
+        # Stack: 0 = animated HUD, 1 = live camera, 2 = video/image, 3 = 3D mesh
         self._hud_cam_stack = QStackedWidget()
         self._hud_cam_stack.addWidget(self.hud)
         self._hud_cam_stack.addWidget(_cam_cont)
         self._hud_cam_stack.addWidget(self._video_cont)
+        self._hud_cam_stack.addWidget(self._model3d_cont)
 
         self._center_split = QSplitter(Qt.Orientation.Vertical)
         self._center_split.setHandleWidth(10)
@@ -409,6 +446,7 @@ class MainWindow(QMainWindow):
         self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
+        self._model3d_open_sig.connect(self._on_model3d_open)
         self._video_close_sig.connect(self._on_video_close)
         self._video_mute_sig.connect(self._on_video_mute)
         self._video_seek_sig.connect(self._on_video_seek)
@@ -455,6 +493,8 @@ class MainWindow(QMainWindow):
     # --- Live camera stream in HUD area ------------------------------------
     def _on_cam_stream(self, start: bool) -> None:
         if start:
+            if hasattr(self, "_model3d_canvas"):
+                self._model3d_canvas.clear_mesh()
             self._hud_cam_stack.setCurrentIndex(1)
         else:
             self._hud_cam_stack.setCurrentIndex(0)
@@ -528,6 +568,8 @@ class MainWindow(QMainWindow):
             return
         # A video and the live camera cannot share the centre of the HUD.
         self._cam_stop.set()
+        if hasattr(self, "_model3d_canvas"):
+            self._model3d_canvas.clear_mesh()
 
         # A video's title is in its own language; left as written (see _show_content).
         self._video_title.setText(f"▶  {(title[:44] if title else 'VIDEO')}")
@@ -578,6 +620,8 @@ class MainWindow(QMainWindow):
             return
 
         self._cam_stop.set()            # the camera cannot share the centre
+        if hasattr(self, "_model3d_canvas"):
+            self._model3d_canvas.clear_mesh()
         if self._video_sync:
             self._video_sync.stop()
         for p in (self._video_player, self._video_sound):
@@ -645,8 +689,59 @@ class MainWindow(QMainWindow):
         if self._video_item is not None:
             self._video_item.setVisible(True)
         self._video_mute_btn.setVisible(True)
+        if hasattr(self, "_model3d_canvas"):
+            self._model3d_canvas.clear_mesh()
+        self._model3d_path = ""
         self._hud_cam_stack.setCurrentIndex(0)
         self._sync_mic_for_video()      # gives the microphone back
+
+    def _on_model3d_open(self, path: str, title: str) -> None:
+        """Display an interactive rotatable `.glb` / `.obj` 3D model in the HUD."""
+        try:
+            self._model3d_canvas.load_mesh(path)
+        except Exception as exc:
+            self._log.append_log(f"SYS: '{Path(path).name}' 3D preview failed — {exc}")
+            return
+
+        self._cam_stop.set()
+        if self._video_sync:
+            self._video_sync.stop()
+        for p in (self._video_player, self._video_sound):
+            if p:
+                p.stop()
+                p.setSource(QUrl())
+        self._video_split = False
+        self._video_kind = "3d"
+        self._set_video_muted(True)
+        self._image_item.setVisible(False)
+        self._image_item.setPixmap(QPixmap())
+        self._model3d_path = str(path)
+        self._model3d_title.setText(f"◧  3D · {(title[:40] if title else Path(path).name)}")
+        self._model3d_spin_btn.setText("⏸  PAUSE")
+        self._hud_cam_stack.setCurrentIndex(3)
+        self._video_on = True
+        self._sync_mic_for_video()
+
+    def _toggle_model3d_spin(self) -> None:
+        if not hasattr(self, "_model3d_canvas"):
+            return
+        want = not self._model3d_canvas.is_spinning()
+        self._model3d_canvas.set_spinning(want)
+        self._model3d_spin_btn.setText("⏸  PAUSE" if want else "⟳  SPIN")
+
+    def _open_model3d_external(self) -> None:
+        p = getattr(self, "_model3d_path", "")
+        if not p:
+            return
+        try:
+            if _OS == "Windows":
+                os.startfile(p)
+            elif _OS == "Darwin":
+                subprocess.Popen(["open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            self._log.append_log(f"SYS: Could not open external 3D viewer — {exc}")
 
     def _set_video_muted(self, muted: bool) -> None:
         """Silence whichever output is carrying the sound for this video."""

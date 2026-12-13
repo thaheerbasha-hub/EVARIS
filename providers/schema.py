@@ -93,6 +93,7 @@ CORE_TOOLS: tuple[str, ...] = (
     "undo",
     "reminder",
     "video_player",
+    "generate_3d_model",
     "close_camera",
 )
 
