@@ -24,6 +24,7 @@ memory/long_term.json
 memory/routines.json
 memory/tasks/
 memory/*.db
+memory/conversation_history.json
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
