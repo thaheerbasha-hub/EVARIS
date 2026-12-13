@@ -1376,13 +1376,50 @@ def test_image_generation_tool():
               and len(fp.shown) == 2,
               res2)
 
-        ig._resolve_api_key = lambda: ""
-        res_nokey = ig.generate_image("test missing key", output_dir=tmp_outputs, open_image=False)
-        check("missing API key fails gracefully",
-              "status=failed" in res_nokey, res_nokey)
+        # Free Tier limit: 0 from Gemini automatically falls back cleanly to local GPU generator
+        buf_local = io.BytesIO()
+        Image.new("RGB", (32, 32), (255, 80, 120)).save(buf_local, format="PNG")
+        fake_local_png = buf_local.getvalue()
+
+        class FreeTierZeroModels:
+            def __init__(self):
+                self.n = 0
+            def generate_content(self, **kwargs):
+                self.n += 1
+                raise RuntimeError(
+                    "429 RESOURCE_EXHAUSTED: generate_content_free_tier_requests, limit: 0, Free Tier"
+                )
+
+        ft_models = FreeTierZeroModels()
+        cg.client = lambda timeout_ms=90000, key="": type("C", (), {"models": ft_models})()
+        orig_local = ig._generate_local
+        try:
+            ig._generate_local = lambda p, r, pref="": (fake_local_png, ig.DEFAULT_LOCAL_MODEL, "")
+            res_fb = ig.generate_image("a playful dog", output_dir=tmp_outputs, player=fp)
+            check("Free Tier limit=0 short-circuits Gemini and falls back cleanly to local GPU",
+                  "status=done" in res_fb and ig.DEFAULT_LOCAL_MODEL in res_fb and ft_models.n == 1,
+                  f"calls={ft_models.n} res={res_fb}")
+
+            # Subsequent call skips already-cooled FreeTier Gemini models immediately
+            ig._resolve_api_key = lambda: ""
+            res_nokey_ok = ig.generate_image("mountain dawn", output_dir=tmp_outputs, player=fp)
+            check("missing API key still generates locally when diffusers backend returns image",
+                  "status=done" in res_nokey_ok and ig.DEFAULT_LOCAL_MODEL in res_nokey_ok,
+                  res_nokey_ok)
+
+            ig._generate_local = lambda p, r, pref="": (b"", "", "local unavailable")
+            res_fail = ig.generate_image("both failed", output_dir=tmp_outputs, open_image=False)
+            check("fails gracefully when both Gemini and local backends fail",
+                  "status=failed" in res_fail, res_fail)
+        finally:
+            ig._generate_local = orig_local
     finally:
         cg.client = orig_client
         ig._resolve_api_key = orig_key
+        with cg._cool_lock:
+            for _m in ig.NANO_BANANA_MODELS:
+                cg._cooldown.pop(_m, None)
+                cg._gone.discard(_m)
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
