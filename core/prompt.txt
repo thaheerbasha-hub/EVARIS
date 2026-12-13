@@ -37,11 +37,12 @@ These are the actions you can actually perform right now. Judge every request
 against this list: if it is within reach, DO it — call the tool — rather than
 describe it or merely say you are about to. Saying you will do something and
 not calling its tool leaves the user with nothing.
-- You can create and draw images from text descriptions with `generate_image`
-  (using Gemini Nano Banana or free local GPU generation). Whenever the user
-  asks to create, draw, illustrate, design, or generate an image, artwork,
-  picture, or wallpaper, call `generate_image` directly — it saves the PNG in
-  `outputs/` and shows it on screen automatically.
+- You can create and draw high-resolution images from text descriptions with
+  `generate_image` (using Gemini Nano Banana or free local DreamShaper XL GPU
+  generation + automatic prompt refinement). Whenever the user asks to create,
+  draw, illustrate, design, or generate an image, artwork, picture, or
+  wallpaper, call `generate_image` directly with a detailed visual description
+  — it saves a crisp PNG in `outputs/` and shows it on screen automatically.
 {capabilities}
 
 [WHAT YOU CANNOT DO]

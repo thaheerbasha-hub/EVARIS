@@ -1337,9 +1337,14 @@ def test_image_generation_tool():
     tmp_outputs = tmp_root / "nested" / "outputs"
     orig_client = cg.client
     orig_key = ig._resolve_api_key
+    orig_as_json = cg.as_json
     try:
         cg.client = lambda timeout_ms=90000, key="": FakeClient()
         ig._resolve_api_key = lambda: "test-gemini-key-placeholder"
+        cg.as_json = lambda *a, **k: {
+            "prompt": "A sharp portrait of a cyberpunk neon lotus glowing in soft volumetric light",
+            "negative_prompt": "blurry, deformed",
+        }
 
         fp = FakePlayer()
         res1 = ig.generate_image(
@@ -1352,6 +1357,9 @@ def test_image_generation_tool():
               "status=done" in res1 and "action=generate_image" in res1, res1)
         check("outputs directory created and non-PNG converted to real PNG file",
               tmp_outputs.is_dir() and len(list(tmp_outputs.glob("*.png"))) == 1)
+        check("short user prompt automatically refined before generation",
+              len(calls) == 1 and "cyberpunk neon lotus glowing" in calls[0][1],
+              str(calls[0] if calls else None))
 
         saved_png = next(tmp_outputs.glob("*.png"))
         check("saved PNG starts with valid PNG header",
@@ -1393,11 +1401,17 @@ def test_image_generation_tool():
         ft_models = FreeTierZeroModels()
         cg.client = lambda timeout_ms=90000, key="": type("C", (), {"models": ft_models})()
         orig_local = ig._generate_local
+        seen_local = []
         try:
-            ig._generate_local = lambda p, r, pref="": (fake_local_png, ig.DEFAULT_LOCAL_MODEL, "")
+            def _fake_local(p, r, pref="", negative_prompt=""):
+                seen_local.append((p, r, pref, negative_prompt))
+                return fake_local_png, ig.DEFAULT_LOCAL_MODEL, ""
+
+            ig._generate_local = _fake_local
             res_fb = ig.generate_image("a playful dog", output_dir=tmp_outputs, player=fp)
-            check("Free Tier limit=0 short-circuits Gemini and falls back cleanly to local GPU",
-                  "status=done" in res_fb and ig.DEFAULT_LOCAL_MODEL in res_fb and ft_models.n == 1,
+            check("Free Tier limit=0 short-circuits Gemini and falls back cleanly to DreamShaper XL",
+                  "status=done" in res_fb and ig.DEFAULT_LOCAL_MODEL in res_fb
+                  and ft_models.n == 1 and bool(seen_local and seen_local[0][3]),
                   f"calls={ft_models.n} res={res_fb}")
 
             # Subsequent call skips already-cooled FreeTier Gemini models immediately
@@ -1407,7 +1421,7 @@ def test_image_generation_tool():
                   "status=done" in res_nokey_ok and ig.DEFAULT_LOCAL_MODEL in res_nokey_ok,
                   res_nokey_ok)
 
-            ig._generate_local = lambda p, r, pref="": (b"", "", "local unavailable")
+            ig._generate_local = lambda p, r, pref="", negative_prompt="": (b"", "", "local unavailable")
             res_fail = ig.generate_image("both failed", output_dir=tmp_outputs, open_image=False)
             check("fails gracefully when both Gemini and local backends fail",
                   "status=failed" in res_fail, res_fail)
@@ -1416,6 +1430,7 @@ def test_image_generation_tool():
     finally:
         cg.client = orig_client
         ig._resolve_api_key = orig_key
+        cg.as_json = orig_as_json
         with cg._cool_lock:
             for _m in ig.NANO_BANANA_MODELS:
                 cg._cooldown.pop(_m, None)
