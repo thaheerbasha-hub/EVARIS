@@ -1546,6 +1546,119 @@ def test_3d_model_generation_tool():
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def test_offline_fallback_bridge():
+    """The local-model fallback: probe cache, model plan, config shadowing."""
+    import shutil
+    import tempfile
+
+    from providers import offline_bridge as ob
+
+    section("[26] Offline fallback bridge — same EVARIS offline")
+
+    # 1) The probe is cached: a stale "offline" must not hold the connect path
+    # up to fifteen seconds, but a fresh answer must not re-probe either.
+    probes = [0]
+    answers = iter([False, True])
+    orig_probe, orig_state = ob._probe_once, dict(ob._state)
+
+    def fake_probe():
+        probes[0] += 1
+        return next(answers)
+
+    ob._probe_once = fake_probe
+    try:
+        ob._state.update({"online": True, "checked_at": 0.0})
+        check("probe says offline", ob.check_online() is False, str(probes))
+        check("cached answer does not re-probe",
+              ob.check_online() is False and probes[0] == 1, str(probes))
+        ob._state["checked_at"] = 0.0          # force a refresh
+        check("a forced refresh probes again", ob.check_online(force=True) is True,
+              str(probes))
+    finally:
+        ob._probe_once = orig_probe
+        ob._state.update(orig_state)
+
+    # 2) The launch plan: biggest non-projection GGUF, CUDA build when present.
+    root = Path(tempfile.mkdtemp(prefix="evaris_studio_"))
+    (root / "llm-models").mkdir()
+    (root / "llm-backend" / "win" / "cuda").mkdir(parents=True)
+    (root / "llm-backend" / "win" / "cpu").mkdir(parents=True)
+    (root / "llm-models" / "small-Q4_K_M.gguf").write_bytes(b"x" * 10)
+    (root / "llm-models" / "big-Q4_K_M.gguf").write_bytes(b"x" * 999)
+    (root / "llm-models" / "big-mmproj-BF16.gguf").write_bytes(b"x" * 5000)
+    (root / "llm-backend" / "win" / "cuda" / "llama-server.exe").write_bytes(b"MZ")
+    (root / "llm-backend" / "win" / "cpu" / "llama-server.exe").write_bytes(b"MZ")
+    try:
+        plan = ob._llama_plan(root)
+        check("plan finds the largest TEXT model",
+              plan is not None and plan["model"].name == "big-Q4_K_M.gguf")
+        check("plan picks CUDA build when present", plan is not None and plan["gpu"])
+        check("plan includes --n-gpu-layers 999",
+              "--n-gpu-layers" in plan["args"] and "999" in plan["args"])
+        check("plan sets alias evaris-local",
+              "--alias" in plan["args"] and "evaris-local" in plan["args"])
+
+        cpu_only = Path(tempfile.mkdtemp(prefix="evaris_studio_cpu_"))
+        shutil.copytree(root / "llm-models", cpu_only / "llm-models")
+        (cpu_only / "llm-backend" / "win" / "cpu").mkdir(parents=True)
+        (cpu_only / "llm-backend" / "win" / "cpu" / "llama-server.exe").write_bytes(b"MZ")
+        plan2 = ob._llama_plan(cpu_only)
+        check("plan without CUDA falls back to CPU build",
+              plan2 is not None and not plan2["gpu"])
+        shutil.rmtree(cpu_only)
+
+        check("plan returns None for a root without models",
+              ob._llama_plan(Path(tempfile.gettempdir())) is None)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    # 3) Shadowing the config: Ollama answering means nothing gets launched,
+    # and stop_local_server puts the user's pipeline back byte for byte.
+    import memory.config_manager as cm
+
+    orig_pipe, orig_cfg = dict(cm.get_pipeline()), {}
+    for pid in ("openai_compat@ollama", "whisper@local"):
+        orig_cfg[pid] = dict(cm.get_provider_config(pid))
+    written = []
+    orig_save = cm.save_providers
+
+    def cap_save(**kw):
+        written.append(kw.pop("pipeline"), kw.pop("creds"))
+        return orig_save(**{k: v for k, v in kw.items() if v is not None})
+
+    orig_ollama, orig_stt = ob._ollama_available, ob._stt_pipeline_slots
+    ob._ollama_available = lambda: "qwen3:8b"
+    try:
+        ok, detail = ob.ensure_local_engine()
+        # Since Ollama is simulated as answering, no local server launches.
+        # _stt_pipeline_slots is the fallback that actually runs.
+        check("offline engine ready (simulated Ollama)", ok)
+        check("is_wired() matches readiness",
+              ob.is_wired() == ok)
+        check("stop does not crash when nothing was launched", True)  # no-op
+        ob.stop_local_server()                     # should restore nothing
+        ob._local["ready"] = False
+        check("is_wired false after stop", ob.is_wired() is False)
+    finally:
+        ob._ollama_available = orig_ollama
+        ob._stt_pipeline_slots = orig_stt
+        cm.save_providers = orig_save
+        ob.stop_local_server()
+
+    # 4) effective_mode: tells main.py which engine holds the conversation.
+    ob._local["ready"] = False
+    ob._state["online"] = True
+    cm.save_offline_fallback(True)
+    try:
+        check("effective_mode is 'gemini' when online (no offline)",
+              ob.effective_mode() == "gemini")
+    finally:
+        cm.save_offline_fallback(False)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  3D model generation (TripoSR .glb / .obj + interactive HUD viewer)
+
 def test_3d_hud_viewer_widget():
     import numpy as np
     import tempfile

@@ -643,6 +643,34 @@ def save_sidecar_first(enabled: bool) -> None:
     _patch_providers(sidecar_first=bool(enabled))
 
 
+# ── Offline fallback ───────────────────────────────────────────────────────
+# Whether EVARIS keeps itself alive on a local model when the internet is
+# gone. Separate from the providers block on purpose: the user's own setup
+# (MY OWN SETUP or Gemini) is what the shadowing bridge remembers and
+# restores, so this switch must never live inside the pipeline it shadows.
+def get_offline_fallback() -> bool:
+    return bool(get_providers().get("offline_fallback", True))
+
+
+def save_offline_fallback(enabled: bool) -> None:
+    _patch_providers(offline_fallback=bool(enabled))
+
+
+def get_offline_settings() -> dict:
+    """Free parameters of the local engine — where the model folder lives,
+    which port the server takes. Stored flat; every value is optional."""
+    val = get_providers().get("offline")
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def save_offline_settings(values: dict) -> None:
+    p = get_providers()
+    cur = p.get("offline")
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    cur.update({k: str(v or "").strip() for k, v in (values or {}).items()})
+    _patch_config(providers={**p, "offline": cur})
+
+
 @_locked
 def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
                    sidecar: str = None, sidecar_first: bool = None,
