@@ -1260,52 +1260,12 @@ class EvarisLive:
                 ThreadPoolExecutor(max_workers=32, thread_name_prefix="evaris"))
 
     async def _watch_network(self):
-        """The offline fallback's heartbeat, session-scoped.
+        """NO LONGER AUTO-SWITCHES MODES.
 
-        Every ten seconds, on the background thread pool — never on the event
-        loop, because the moment the internet drops it may be launching a
-        server and loading a 5 GB model — it probes connectivity and keeps the
-        local engine matching the world: wired on when offline, unwired on
-        when the router is back. A flip that it actually performs asks for a
-        reconnect with the conversation kept, so the next session opens on
-        the right engine without losing what was said."""
-        try:
-            from memory.config_manager import get_offline_fallback
-            if not get_offline_fallback():
-                return
-        except Exception:
-            return
-        while True:
-            await asyncio.sleep(10)
-            try:
-                from providers.offline_bridge import tick
-                flip = await asyncio.to_thread(tick)
-            except Exception as e:
-                print(f"[OfflineBridge] tick: {e}")
-                continue
-            online, wired = flip["online"], flip["wired"]
-            key = "on" if online else ("off-wired" if wired else "off")
-            if key == getattr(self, "_net_state_key", None):
-                continue
-            prev = getattr(self, "_net_state_key", None)
-            self._net_state_key = key
-            if prev is None:
-                continue                      # the connect path already decided
-            if online and prev.startswith("off"):
-                self.ui.write_log(
-                    "SYS: Internet back — switching to the online model, "
-                    "conversation kept.")
-                self.request_reconnect(keep_context=True, reason="network restored")
-            elif not online and prev == "on":
-                if wired:
-                    self.ui.write_log(
-                        "SYS: No internet — running on the local model. "
-                        "The conversation is kept.")
-                    self.request_reconnect(keep_context=True, reason="offline fallback")
-                else:
-                    self.ui.write_log(
-                        f"SYS: No internet and the local model is not ready "
-                        f"({flip['detail']}).")
+        Network monitoring for auto-fallback has been removed.
+        User must manually choose Online/Offline in Modes tab.
+        """
+        pass
 
     async def _watch_reconnect(self):
         """Session-scoped task: when a voluntary reconnect is requested, raise a
@@ -2780,53 +2740,21 @@ class EvarisLive:
     def _engine_mode(self) -> str:
         """Which engine the NEXT session opens on.
 
-        Normally the user's own setting. With the offline fallback on, the
-        bridge decides instead: the internet is gone and a local engine is
-        answering, and the answer is `pipeline` — the same EVARIS, same
-        prompt and memory, only the model underneath changes. The bridge is
-        imported lazily, exactly like the rest of the engine section: a
-        default install without the providers folder keeps returning
-        "gemini" from the config alone."""
+        MANUAL ONLY - returns user's explicit choice from Modes tab.
+        No automatic network-based switching. Always starts in ONLINE mode
+        at launch (defaults to 'gemini')."""
         try:
-            from memory.config_manager import get_offline_fallback, get_provider_mode
-            if get_offline_fallback():
-                from providers.offline_bridge import effective_mode
-                return effective_mode()
+            from memory.config_manager import get_provider_mode
             return get_provider_mode()
         except Exception:
             return "gemini"
 
     def _bring_up_offline_engine(self):
-        """Bring the local engine up before a connect, when the internet is
-        gone. `None` when there is nothing to do (feature off, internet up, or
-        the engine already answering).
+        """NO LONGER AUTO-STARTS OFFLINE ENGINE.
 
-        This runs on the connect path, so a first-time model load takes its
-        minutes here rather than mid-conversation: waiting for the brain to
-        boot before opening the conversation is the right order, and the wait
-        is said on screen rather than left to look like a freeze. It also
-        keeps the retry loop from hammering a dead Gemini endpoint while the
-        local side is still warming up — the next pass picks the pipeline up
-        in `effective_mode()` the moment it is ready."""
-        try:
-            from memory.config_manager import get_offline_fallback
-            if not get_offline_fallback():
-                return
-            from providers.offline_bridge import check_online, ensure_local_engine, is_wired
-            if check_online():
-                return
-            if is_wired():
-                return
-            self.ui.write_log("SYS: No internet — starting the local model. "
-                              "First load can take a few minutes...")
-            ok, detail = ensure_local_engine()
-            self.ui.write_log(
-                f"SYS: Local model ready ({detail})."
-                if ok else
-                f"SYS: Local model not ready ({detail}) — staying on the "
-                "online engine and retrying when the internet is back.")
-        except Exception as e:
-            print(f"[OfflineBridge] bring-up: {e}")
+        The user must manually switch to OFFLINE mode in the Modes tab.
+        This method is kept for compatibility but does nothing."""
+        pass
 
     def _resolve_engine_caps(self):
         """What the chosen engine can do — or None for Gemini Live.
@@ -2992,7 +2920,7 @@ class EvarisLive:
                 # declarations depend on what the engine can serve. On a default
                 # install this returns None in a few microseconds and nothing
                 # below behaves any differently.
-                self._bring_up_offline_engine()
+                # _bring_up_offline_engine() removed - no auto-switching modes
                 self._engine_caps = self._resolve_engine_caps()
                 if self._engine_caps is None and not _gemini_usable():
                     # Nothing can hold the conversation: Gemini has no key (or the
@@ -3111,7 +3039,7 @@ class EvarisLive:
                     self._reconnect_event.clear()  # ignore requests from before this session
                     tg.create_task(self._watch_reconnect())
                     tg.create_task(self._watch_stall())
-                    tg.create_task(self._watch_network())
+                    # _watch_network() removed - no auto-switching modes
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())

@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QSlider,
+    QTabWidget,
 )
 
 from gui.theme import (
@@ -158,74 +159,47 @@ class ProvidersOverlay(_HudOverlay):
         title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         outer.addWidget(title)
 
-        sub = QLabel("Choose what powers the conversation. "
-                     "Gemini is the default and needs nothing set up here.")
-        sub.setWordWrap(True)
-        sub.setFont(hud_font(8))
-        sub.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
-        outer.addWidget(sub)
+        # ── Tabs: Modes | Providers ────────────────────────────────────────
+        self._tabs = QTabWidget()
+        self._tabs.setStyleSheet(f"""
+            QTabWidget::pane {{
+                border: 1px solid {C.BORDER_B};
+                background: rgba(0, 6, 10, 200);
+                border-radius: 5px;
+            }}
+            QTabBar::tab {{
+                background: transparent;
+                color: {C.TEXT_DIM};
+                padding: 8px 16px;
+                font: 8pt;
+                border: 1px solid transparent;
+                border-bottom: none;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }}
+            QTabBar::tab:selected {{
+                background: {C.PRI_GHO};
+                color: {C.PRI};
+                border: 1px solid {C.PRI_DIM};
+                border-bottom: 1px solid {C.PRI_GHO};
+            }}
+            QTabBar::tab:hover:!selected {{
+                color: {C.TEXT};
+            }}
+        """)
+        outer.addWidget(self._tabs, 1)
 
-        # ── Mode: two cards, not a dropdown ─────────────────────────────────
-        # A dropdown hides the option you did not choose. This is the one
-        # decision on the panel that changes everything below it, and both
-        # answers deserve to be readable at the same time.
-        self._mode = get_provider_mode()
-        cards = QHBoxLayout(); cards.setSpacing(10)
-        self._card_gemini = self._mode_card(
-            "☁  GEMINI LIVE",
-            "One connection carries your voice, its voice, the transcript and "
-            "the tools together. The fastest option — about half a second to "
-            "the first word.",
-            "gemini")
-        self._card_local = self._mode_card(
-            "🖥  MY OWN SETUP",
-            "Your choice of hearing, thinking and speaking. Can run entirely on "
-            "this computer, with nothing leaving it. Slower: 1.5 to 4 seconds.",
-            "pipeline")
-        cards.addWidget(self._card_gemini)
-        cards.addWidget(self._card_local)
-        outer.addLayout(cards)
+        # Tab 1: MODES — manual Online/Offline choice
+        self._build_modes_tab()
 
-        # ── Body ────────────────────────────────────────────────────────────
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setStyleSheet(
-            "QScrollArea { background: transparent; }"
-            f"QScrollBar:vertical {{ background: {C.DARK}; width: 9px; "
-            f"margin: 0; border-radius: 4px; }}"
-            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; "
-            f"border-radius: 4px; min-height: 30px; }}"
-            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
-            "QScrollBar::add-page, QScrollBar::sub-page { background: none; }")
-        self._scroll.setMinimumHeight(230)
-        self._scroll.setMaximumHeight(360)
-        outer.addWidget(self._scroll, 1)
+        # Tab 2: PROVIDERS — the existing detailed configuration
+        self._build_providers_tab()
 
-        self._body = QWidget()
-        self._body.setStyleSheet("background: transparent;")
-        self._body_lay = QVBoxLayout(self._body)
-        self._body_lay.setContentsMargins(0, 2, 8, 2)
-        self._body_lay.setSpacing(10)
-        self._scroll.setWidget(self._body)
-
-        # Built BEFORE the body, because `_rebuild_body` writes into it — and
-        # added to the layout after, so it still sits under the scroll area.
+        # Footer and buttons
         self._footer = QLabel("")
         self._footer.setWordWrap(True)
         self._footer.setFont(hud_font(7))
         self._footer.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
-
-        # Every value below is a service id — "openai_compat@minimax" — so the
-        # fallback, the coding model and ② THINKING can each be a different
-        # service with settings of its own.
-        self._pipe = {slot: self._normalise(sid, slot)
-                      for slot, sid in dict(get_pipeline()).items()}
-        self._sidecar = self._normalise(get_sidecar_provider(), "llm")
-        self._coding = self._normalise(get_coding_provider(), "llm")
-        self._sidecar_first = get_sidecar_first()
-        self._rebuild_body()
-
         outer.addWidget(self._footer)
 
         row = QHBoxLayout(); row.setSpacing(8)
@@ -253,7 +227,107 @@ class ProvidersOverlay(_HudOverlay):
         close.clicked.connect(self.hide)
         row.addWidget(close, 1)
         outer.addLayout(row)
-        self._refresh_cards()
+
+        # Initial state
+        self._mode = get_provider_mode()
+        self._refresh_mode_cards()
+        self._rebuild_providers_body()
+
+    # ── Tab 1: MODES — manual Online/Offline choice ────────────────────────
+    def _build_modes_tab(self) -> None:
+        """Build the Modes tab with Online (Gemini Live) and Offline (Local) cards."""
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        title = QLabel("⚙  MODES")
+        title.setFont(hud_font(11, QFont.Weight.Bold))
+        title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        lay.addWidget(title)
+
+        sub = QLabel(
+            "Choose how the assistant runs. This is a MANUAL choice — "
+            "the assistant will NOT switch modes automatically based on network state. "
+            "Default is ONLINE (Gemini Live) even without internet."
+        )
+        sub.setWordWrap(True)
+        sub.setFont(hud_font(8))
+        sub.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        lay.addWidget(sub)
+
+        # Two cards side by side
+        cards = QHBoxLayout()
+        cards.setSpacing(10)
+        self._mode_card_online = self._mode_card(
+            "☁  ONLINE — GEMINI LIVE",
+            "Gemini Live API: voice, transcript, and tools over one connection. "
+            "Fastest option (~0.5s to first word). Requires internet and API key.",
+            "gemini")
+        self._mode_card_offline = self._mode_card(
+            "🖥  OFFLINE — MY OWN SETUP",
+            "Local models for hearing (Whisper), thinking (Ollama/LM Studio/llama.cpp), "
+            "and speaking (Piper/system TTS). Runs entirely on this computer. "
+            "Slower: 1.5–4s to first word. No internet required.",
+            "pipeline")
+        cards.addWidget(self._mode_card_online)
+        cards.addWidget(self._mode_card_offline)
+        lay.addLayout(cards)
+
+        # Info box
+        info = QLabel(
+            "⚠  Manual only: The assistant will NOT auto-switch to offline when "
+            "internet drops. You must explicitly change the mode here. "
+            "At launch it always starts in ONLINE mode, even without network."
+        )
+        info.setWordWrap(True)
+        info.setFont(hud_font(7))
+        info.setStyleSheet(f"color: {C.ACC2}; background: {C.PRI_GHO}; "
+                           f"border: 1px solid {C.PRI_DIM}; border-radius: 4px; padding: 8px;")
+        lay.addWidget(info)
+
+        lay.addStretch(1)
+        self._tabs.addTab(tab, "MODES")
+
+    # ── Tab 2: PROVIDERS — detailed configuration ─────────────────────────
+    def _build_providers_tab(self) -> None:
+        """Build the Providers tab (previously the main body)."""
+        self._providers_tab = QWidget()
+        self._providers_lay = QVBoxLayout(self._providers_tab)
+        self._providers_lay.setContentsMargins(0, 0, 8, 0)
+        self._providers_lay.setSpacing(10)
+
+        # Scroll area for providers
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setStyleSheet(
+            "QScrollArea { background: transparent; }"
+            f"QScrollBar:vertical {{ background: {C.DARK}; width: 9px; "
+            f"margin: 0; border-radius: 4px; }}"
+            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; "
+            f"border-radius: 4px; min-height: 30px; }}"
+            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
+            "QScrollBar::add-page, QScrollBar::sub-page { background: none; }")
+        self._scroll.setMinimumHeight(230)
+        self._scroll.setMaximumHeight(360)
+        self._providers_lay.addWidget(self._scroll, 1)
+
+        self._body = QWidget()
+        self._body.setStyleSheet("background: transparent;")
+        self._body_lay = QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(0, 2, 8, 2)
+        self._body_lay.setSpacing(10)
+        self._scroll.setWidget(self._body)
+
+        # Initialize providers state
+        self._pipe = {slot: self._normalise(sid, slot)
+                      for slot, sid in dict(get_pipeline()).items()}
+        self._sidecar = self._normalise(get_sidecar_provider(), "llm")
+        self._coding = self._normalise(get_coding_provider(), "llm")
+        self._sidecar_first = get_sidecar_first()
+
+        self._tabs.addTab(self._providers_tab, "PROVIDERS")
 
     # ── pieces ───────────────────────────────────────────────────────────────
     def _mode_card(self, title: str, body: str, value: str) -> QPushButton:
@@ -267,8 +341,8 @@ class ProvidersOverlay(_HudOverlay):
         b.setProperty("modeValue", value)
         return b
 
-    def _refresh_cards(self) -> None:
-        for card in (self._card_gemini, self._card_local):
+    def _refresh_mode_cards(self) -> None:
+        for card in (self._mode_card_online, self._mode_card_offline):
             on = card.property("modeValue") == self._mode
             card.setChecked(on)
             card.setStyleSheet(f"""
@@ -285,7 +359,7 @@ class ProvidersOverlay(_HudOverlay):
     def _on_live_ready(self) -> None:
         """A machine-supplied list has arrived — redraw once so it appears."""
         if not self.isHidden():
-            self._rebuild_body()
+            self._rebuild_providers_body()
 
     # ── Asking an endpoint what it has, without being asked to ──────────────
     def _fetch_models(self, pid: str) -> None:
@@ -386,12 +460,12 @@ class ProvidersOverlay(_HudOverlay):
 
     def _set_mode(self, value: str) -> None:
         if value == self._mode:
-            self._refresh_cards()
+            self._refresh_mode_cards()
             return
         self._mode = value
         self._remember_edits()
-        self._refresh_cards()
-        QTimer.singleShot(0, self._rebuild_body)
+        self._refresh_mode_cards()
+        QTimer.singleShot(0, self._rebuild_providers_body)
 
     def _box(self, title_widgets: list) -> tuple[QWidget, QVBoxLayout]:
         """A bordered section. Grouping is the difference between three
@@ -584,7 +658,7 @@ class ProvidersOverlay(_HudOverlay):
             elif item.layout() is not None:
                 self._clear(item.layout())
 
-    def _rebuild_body(self) -> None:
+    def _rebuild_providers_body(self) -> None:
         # Keep whatever is in the boxes before they are destroyed.
         #
         # A redraw can be triggered by things the person did not do: a model
@@ -662,7 +736,7 @@ class ProvidersOverlay(_HudOverlay):
             # Ollama and the address is already right.
             self._apply_entry(slot, sid)
             self._fetch_models(sid)
-        QTimer.singleShot(0, self._rebuild_body)
+        QTimer.singleShot(0, self._rebuild_providers_body)
 
     def _fields_into(self, lay, slot: str, sid: str) -> None:
         from dataclasses import replace
@@ -822,7 +896,7 @@ class ProvidersOverlay(_HudOverlay):
     def _toggle_more(self, pid: str) -> None:
         self._more[pid] = not self._more.get(pid)
         self._remember_edits()
-        QTimer.singleShot(0, self._rebuild_body)
+        QTimer.singleShot(0, self._rebuild_providers_body)
 
     def _sidecar_box_widget(self) -> QWidget:
         head = self._label("⚡  BACKGROUND REQUESTS", 9, C.PRI, bold=True)
@@ -931,7 +1005,7 @@ class ProvidersOverlay(_HudOverlay):
         if sid:
             self._apply_entry("llm", sid)
             self._fetch_models(sid)
-        QTimer.singleShot(0, self._rebuild_body)
+        QTimer.singleShot(0, self._rebuild_providers_body)
 
     def _coding_changed(self, _ix) -> None:
         sid = self._coding_combo.currentData() or ""
@@ -940,7 +1014,7 @@ class ProvidersOverlay(_HudOverlay):
         if sid:
             self._apply_entry("llm", sid)
             self._fetch_models(sid)
-        QTimer.singleShot(0, self._rebuild_body)
+        QTimer.singleShot(0, self._rebuild_providers_body)
 
     def _update_footer(self) -> None:
         if self._mode != "pipeline":

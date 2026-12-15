@@ -531,8 +531,16 @@ def get_providers() -> dict:
     return _upgrade_ids(dict(val)) if isinstance(val, dict) else {}
 
 
+# Provider mode constants - user manually chooses these, no auto-switching
+PROVIDER_MODE_GEMINI = "gemini"      # the conversation runs on the Live API (Online)
+PROVIDER_MODE_PIPELINE = "pipeline"  # STT -> LLM -> TTS, assembled from providers (Offline)
+
+
 def get_provider_mode() -> str:
-    """Which engine holds the conversation. Defaults to Gemini Live."""
+    """Which engine holds the conversation. Defaults to Gemini Live (Online).
+
+    This is a MANUAL choice only - no automatic fallback based on network state.
+    User must explicitly switch in the Modes tab."""
     mode = str(get_providers().get("mode", "") or "").strip().lower()
     return mode if mode in (PROVIDER_MODE_GEMINI, PROVIDER_MODE_PIPELINE) \
         else PROVIDER_MODE_GEMINI

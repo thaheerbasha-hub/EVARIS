@@ -390,22 +390,13 @@ def stop_local_server(kill: bool = True) -> None:
 #  The one step the run loop calls
 # ─────────────────────────────────────────────────────────────────────────────
 def tick() -> dict:
-    """Probe once, and keep the engine matching the world.
+    """Probe once and report online status.
 
-    Called on a plain thread every ten seconds while a session is open —
-    NEVER from the event loop, because wiring up takes the model-load time.
-    Reports what it decided so the caller can say it once, not on every flip."""
-    from memory.config_manager import get_offline_fallback
+    NO AUTO-SWITCHING - user manually chooses Online/Offline in Modes tab.
+    This only reports connectivity for informational purposes."""
     online = check_online()
     out: dict = {"online": online, "wired": False, "detail": ""}
-    if online:
-        stop_local_server()
-        return out
-    if not get_offline_fallback():
-        return out
-    ok, detail = ensure_local_engine()
-    out["wired"] = ok
-    out["detail"] = detail
+    # Do not auto-switch modes. User must manually choose Online/Offline.
     return out
 
 
@@ -418,17 +409,7 @@ def is_wired() -> bool:
 def effective_mode() -> str:
     """Which engine holds the conversation RIGHT NOW.
 
-    `pipeline` the moment the internet is gone and the local engine answers;
-    the user's own setting at every other time. This is the whole interface
-    to the feature — main.py asks it, and nothing else changes."""
-    from memory.config_manager import get_offline_fallback, get_provider_mode
-    mode = get_provider_mode()
-    if not get_offline_fallback():
-        return mode
-    if check_online() and mode == "gemini":
-        return "gemini"
-    with _local_lock:
-        ready = _local["ready"]
-    if ready and mode == "gemini":
-        return "pipeline"
-    return mode
+    MANUAL ONLY - returns user's explicit choice from Modes tab.
+    No automatic network-based switching."""
+    from memory.config_manager import get_provider_mode
+    return get_provider_mode()
