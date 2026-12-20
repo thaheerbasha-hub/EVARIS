@@ -305,6 +305,21 @@ class _MeshGLRenderer:
             self._failed = True
             return None
 
+    def clear(self) -> None:
+        self._n_verts = 0
+        try:
+            if self._ready and self._ctx is not None and self._surf is not None and self._ctx.makeCurrent(self._surf):
+                if self._vbo:
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self._vbo)
+                    gl.glBufferData(gl.GL_ARRAY_BUFFER, 0, None, gl.GL_STATIC_DRAW)
+                    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+                self._ctx.doneCurrent()
+        except Exception:
+            pass
+        self._msaa_fbo = None
+        self._res_fbo = None
+        self._fbo_sz = (0, 0)
+
 
 class MeshPreviewCanvas(QWidget):
     """Interactive mouse-rotatable 3D model canvas embedded inside the HUD."""
@@ -314,6 +329,7 @@ class MeshPreviewCanvas(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
+        self._has_mesh = False
         self._pos: Optional[np.ndarray] = None
         self._nrm: Optional[np.ndarray] = None
         self._col: Optional[np.ndarray] = None
@@ -332,22 +348,32 @@ class MeshPreviewCanvas(QWidget):
     def load_mesh(self, path: str | Path) -> int:
         """Load mesh from `path`, reset view, start turntable spin, return face count."""
         pos, nrm, col = load_mesh_arrays(path)
-        self._pos, self._nrm, self._col = pos, nrm, col
+        n_tris = len(pos) // 3
         self._gl.set_mesh(pos, nrm, col)
+        self._has_mesh = True
+        if self._gl._ready:
+            # Uploaded to GPU VBO; release full CPU arrays immediately.
+            self._pos = None
+            self._nrm = None
+            self._col = None
+        else:
+            self._pos, self._nrm, self._col = pos, nrm, col
         self.reset_view()
         self.set_spinning(True)
         self.update()
-        return len(pos) // 3
+        return n_tris
 
     def clear_mesh(self) -> None:
         self._timer.stop()
+        self._has_mesh = False
         self._pos = None
         self._nrm = None
         self._col = None
+        self._gl.clear()
 
     def set_spinning(self, enabled: bool) -> None:
         self._spinning = bool(enabled)
-        if self._spinning and self._pos is not None:
+        if self._spinning and self._has_mesh:
             if not self._timer.isActive():
                 self._timer.start()
         else:
@@ -363,7 +389,7 @@ class MeshPreviewCanvas(QWidget):
         self.update()
 
     def _tick(self) -> None:
-        if self._pos is None or not self.isVisible():
+        if not self._has_mesh or not self.isVisible():
             self._timer.stop()
             return
         self._yaw = (self._yaw + 0.022) % (2.0 * math.pi)
@@ -388,7 +414,7 @@ class MeshPreviewCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = None
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            if self._spinning and self._pos is not None:
+            if self._spinning and self._has_mesh:
                 self._timer.start()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -426,11 +452,11 @@ class MeshPreviewCanvas(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), qcol(C.BG))
+        p.fillRect(self.rect(), qcol(C.HUD_MID))
         w = max(16, self.width())
         h = max(16, self.height())
 
-        if self._pos is not None:
+        if self._has_mesh:
             dpr = max(1.0, float(self.devicePixelRatioF()))
             qimg = self._gl.render(
                 int(round(w * dpr)), int(round(h * dpr)),

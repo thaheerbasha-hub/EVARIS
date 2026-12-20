@@ -170,7 +170,7 @@ def _llama_plan(root: Path) -> dict | None:
     args = [str(exe),
             "-m", str(model),
             "--alias", "evaris-local",
-            "--ctx-size", "8192",
+            "--ctx-size", "16384",
             "--host", "127.0.0.1",
             "--port", str(port)]
     if gpu:

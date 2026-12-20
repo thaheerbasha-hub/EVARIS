@@ -34,7 +34,10 @@ from PyQt6.QtWidgets import (
 from gui.theme import (
     C,
     DEFAULT_UI_COLOR,
+    DEFAULT_UI_THEME,
     _OS,
+    _read_full_config,
+    get_ui_theme,
     qcol,
 )
 
@@ -49,9 +52,9 @@ class SetupOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             SetupOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
 
@@ -73,7 +76,17 @@ class SetupOverlay(QWidget):
             w.setStyleSheet(f"color: {color}; background: transparent;")
             return w
 
-        layout.addWidget(_lbl("◈  INITIALISATION REQUIRED", 13, True))
+        try:
+            from gui.widgets import ArcLogo
+            logo_row = QHBoxLayout()
+            logo_row.addStretch()
+            logo_row.addWidget(ArcLogo(self, size=54, badge=False))
+            logo_row.addStretch()
+            layout.addLayout(logo_row)
+        except Exception:
+            pass
+
+        layout.addWidget(_lbl("EVARIS  ·  INITIALISATION REQUIRED", 13, True))
         layout.addWidget(_lbl("Configure EVARIS before first boot.", 9, color=C.PRI_DIM))
         layout.addSpacing(6)
 
@@ -90,8 +103,8 @@ class SetupOverlay(QWidget):
         self._key_input.setFixedHeight(32)
         self._key_input.setStyleSheet(f"""
             QLineEdit {{
-                background: #000d12; color: {C.TEXT};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px;
+                background: {C.SURFACE_SOFT}; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; border-radius: 10px; padding: 4px 10px;
             }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
         """)
@@ -128,11 +141,11 @@ class SetupOverlay(QWidget):
         init_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         init_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                background: {C.PRI}; color: #ffffff;
+                border: 1px solid {C.PRI}; border-radius: 12px;
             }}
             QPushButton:hover {{
-                background: {C.PRI_GHO}; border: 1px solid {C.PRI};
+                background: {C.PRI_DIM}; border: 1px solid {C.PRI_DIM};
             }}
         """)
         init_btn.clicked.connect(self._submit)
@@ -146,8 +159,8 @@ class SetupOverlay(QWidget):
         local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         local_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_DIM};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 10px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
         """)
@@ -156,21 +169,21 @@ class SetupOverlay(QWidget):
 
     def _sel(self, key: str):
         self._sel_os = key
-        pal = {"windows":(C.PRI,"#001a22"),"mac":(C.ACC2,"#1a1400"),"linux":(C.GREEN,"#001a0d")}
+        pal = {"windows":(C.PRI,"#ffffff"),"mac":(C.ACC2,"#ffffff"),"linux":(C.GREEN,"#ffffff")}
         for k, btn in self._os_btns.items():
             if k == key:
                 fg, bg = pal[k]
                 btn.setStyleSheet(f"""
                     QPushButton {{
                         background: {fg}; color: {bg};
-                        border: none; border-radius: 3px; font-weight: bold;
+                        border: none; border-radius: 10px; font-weight: bold;
                     }}
                 """)
             else:
                 btn.setStyleSheet(f"""
                     QPushButton {{
-                        background: #000d12; color: {C.TEXT_DIM};
-                        border: 1px solid {C.BORDER}; border-radius: 3px;
+                        background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                        border: 1px solid {C.BORDER}; border-radius: 10px;
                     }}
                     QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
                 """)
@@ -256,7 +269,7 @@ class HueWheel(QWidget):
         ang = self._hue * 2 * math.pi
         hx  = center.x() + r * math.cos(ang)
         hy  = center.y() - r * math.sin(ang)
-        p.setPen(QPen(QColor("#00060a"), 2))
+        p.setPen(QPen(qcol(C.TEXT), 2))
         p.setBrush(QBrush(QColor("#ffffff")))
         p.drawEllipse(QPointF(hx, hy), 7.5, 7.5)
         p.end()
@@ -286,24 +299,33 @@ class CustomizeOverlay(QWidget):
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
     model_switched = pyqtSignal(str)         # 'evaris' | 'vision' (fires live on switch)
     voice_switched = pyqtSignal(str)         # instant EVARIS voice update
-    _OW, _OH = 440, 628
+    theme_changed = pyqtSignal(str)          # 'bright' | 'dark' (emitted on save)
+    hud_toggle_changed = pyqtSignal(bool)   # floating HUD on/off, applied instantly
+    live_screen_changed = pyqtSignal(bool)  # continuous live screen perception on/off
+    _OW, _OH = 440, 704
 
     def __init__(self, assistant_name="EVARIS", user_name="",
                  ui_color=DEFAULT_UI_COLOR, voice="", parent=None,
                  *, initial_tab: str = "customise",
-                 active_model: str | None = None):
+                 active_model: str | None = None,
+                 ui_theme: str | None = None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._initial_theme = (ui_theme or get_ui_theme() or DEFAULT_UI_THEME).strip().lower()
+        if self._initial_theme not in ("bright", "dark"):
+            self._initial_theme = DEFAULT_UI_THEME
+        self._sel_theme = self._initial_theme
+        self.on_theme_preview = None   # callable(theme_name) — live preview; MainWindow wires it
         self.setStyleSheet(f"""
             CustomizeOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 16, 22, 16)
-        lay.setSpacing(8)
+        lay.setContentsMargins(22, 14, 22, 14)
+        lay.setSpacing(6)
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
             w = QLabel(txt); w.setAlignment(align)
@@ -312,9 +334,11 @@ class CustomizeOverlay(QWidget):
             w.setStyleSheet(f"color: {color}; background: transparent;")
             return w
 
-        _fs = (f"QLineEdit {{ background: #000d12; color: {C.TEXT}; "
-               f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
-               f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
+        self._field_css = (
+            f"QLineEdit {{ background: {C.SURFACE_SOFT}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 4px 10px; }}"
+            f"QLineEdit:focus {{ border: 1px solid {C.PRI}; background: {C.PANEL}; }}")
+        _fs = self._field_css
 
         lay.addWidget(_lbl("⚙  ASSISTANT SETTINGS", 12, True))
 
@@ -446,24 +470,40 @@ class CustomizeOverlay(QWidget):
         m_done.setCursor(Qt.CursorShape.PointingHandCursor)
         m_done.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                background: {C.PRI}; color: #ffffff;
+                border: 1px solid {C.PRI}; border-radius: 10px;
             }}
-            QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
+            QPushButton:hover {{ background: {C.PRI_DIM}; border: 1px solid {C.PRI_DIM}; }}
         """)
         m_done.clicked.connect(self.hide)
         ml.addWidget(m_done)
         self._stack.addWidget(p_models)
 
         # ═════════════════════════════════════════════════════════════════════
-        # TAB 1: CUSTOMISE  (Name, User Name, Voice, UI Colour)
+        # TAB 1: CUSTOMISE  (Theme, Name, User Name, Voice, UI Colour)
         # ═════════════════════════════════════════════════════════════════════
         p_cust = QWidget()
         p_cust.setStyleSheet("background: transparent;")
         cl = QVBoxLayout(p_cust)
         cl.setContentsMargins(0, 4, 0, 0)
-        cl.setSpacing(6)
+        cl.setSpacing(5)
 
+        cl.addWidget(_lbl("THEME", 8, color=C.TEXT_DIM,
+                          align=Qt.AlignmentFlag.AlignLeft))
+        theme_row = QHBoxLayout(); theme_row.setSpacing(6)
+        self._theme_btns: dict[str, QPushButton] = {}
+        for tkey, tlabel in (("bright", "☀  BRIGHT"), ("dark", "🌙  DARK")):
+            tb = QPushButton(tlabel)
+            tb.setCheckable(True)
+            tb.setFixedHeight(32)
+            tb.setFont(hud_font(8.5, QFont.Weight.Bold))
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.clicked.connect(lambda _=False, k=tkey: self._pick_theme(k))
+            self._theme_btns[tkey] = tb
+            theme_row.addWidget(tb)
+        cl.addLayout(theme_row)
+
+        cl.addSpacing(2)
         cl.addWidget(_lbl("ASSISTANT NAME", 8, color=C.TEXT_DIM,
                           align=Qt.AlignmentFlag.AlignLeft))
         self._name_input = QLineEdit(assistant_name)
@@ -510,11 +550,12 @@ class CustomizeOverlay(QWidget):
         df_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         df_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 10px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
+        self._df_btn = df_btn
         df_btn.clicked.connect(lambda: self._set_color(DEFAULT_UI_COLOR))
         clr_hdr.addWidget(df_btn)
         cl.addLayout(clr_hdr)
@@ -538,6 +579,38 @@ class CustomizeOverlay(QWidget):
         self._hex_input.textEdited.connect(self._on_hex_edited)
         cl.addWidget(self._hex_input)
 
+        # ── Floating HUD toggle — applied instantly, not on Apply ─────────
+        cl.addSpacing(2)
+        fh_hdr = QHBoxLayout()
+        fh_hdr.addWidget(_lbl("FLOATING HUD  ·  always-on-top pill, works while minimised", 8,
+                              color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        fh_hdr.addStretch()
+        self._hud_on = bool(_read_full_config().get("floating_hud_enabled", True))
+        self._hud_toggle_btn = QPushButton()
+        self._hud_toggle_btn.setFixedSize(58, 22)
+        self._hud_toggle_btn.setFont(hud_font(7.5, QFont.Weight.Bold))
+        self._hud_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hud_toggle_btn.clicked.connect(lambda _=False: self._toggle_hud())
+        fh_hdr.addWidget(self._hud_toggle_btn)
+        cl.addLayout(fh_hdr)
+        self._refresh_hud_toggle_btn()
+
+        # ── Live Screen perception toggle — applied instantly ─────────────
+        cl.addSpacing(2)
+        ls_hdr = QHBoxLayout()
+        ls_hdr.addWidget(_lbl("LIVE SCREEN  ·  continuous adaptive visual stream", 8,
+                              color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        ls_hdr.addStretch()
+        self._live_screen_on = bool(_read_full_config().get("live_screen_enabled", True))
+        self._live_toggle_btn = QPushButton()
+        self._live_toggle_btn.setFixedSize(58, 22)
+        self._live_toggle_btn.setFont(hud_font(7.5, QFont.Weight.Bold))
+        self._live_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._live_toggle_btn.clicked.connect(lambda _=False: self._toggle_live_screen())
+        ls_hdr.addWidget(self._live_toggle_btn)
+        cl.addLayout(ls_hdr)
+        self._refresh_live_toggle_btn()
+
         cl.addSpacing(4)
         btn_row = QHBoxLayout(); btn_row.setSpacing(8)
 
@@ -547,10 +620,10 @@ class CustomizeOverlay(QWidget):
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                background: {C.PRI}; color: #ffffff;
+                border: 1px solid {C.PRI}; border-radius: 10px;
             }}
-            QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
+            QPushButton:hover {{ background: {C.PRI_DIM}; border: 1px solid {C.PRI_DIM}; }}
         """)
         save_btn.clicked.connect(self._save)
         btn_row.addWidget(save_btn)
@@ -561,19 +634,88 @@ class CustomizeOverlay(QWidget):
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 10px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
+        self._cancel_btn = cancel_btn
         cancel_btn.clicked.connect(self._cancel)
         btn_row.addWidget(cancel_btn)
         cl.addLayout(btn_row)
         self._stack.addWidget(p_cust)
 
+        self._refresh_theme_btns()
+        if hasattr(self, "_hud_toggle_btn"):
+            self._refresh_hud_toggle_btn()
+        if hasattr(self, "_live_toggle_btn"):
+            self._refresh_live_toggle_btn()
         self._refresh_voice_btns()
         self._refresh_model_cards()
         self.select_tab(initial_tab)
+
+    # ── theme switching ──────────────────────────────────────────────────────
+    def _pick_theme(self, theme_name: str) -> None:
+        t = "dark" if str(theme_name or "").strip().lower() == "dark" else "bright"
+        self._sel_theme = t
+        if self.on_theme_preview:
+            self.on_theme_preview(t)
+        self._refresh_theme_styles()
+
+    def _refresh_theme_btns(self) -> None:
+        if not hasattr(self, "_theme_btns"):
+            return
+        for key, b in self._theme_btns.items():
+            on = (key == self._sel_theme)
+            b.setChecked(on)
+            if on:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: {C.PRI}; color: #ffffff;
+                        border: 1px solid {C.PRI}; border-radius: 10px; font-weight: bold; }}
+                """)
+            else:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                        border: 1px solid {C.BORDER}; border-radius: 10px; }}
+                    QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+                """)
+
+    def _refresh_theme_styles(self) -> None:
+        """Re-apply overlay container, inputs and pills after a live theme change."""
+        self.setStyleSheet(f"""
+            CustomizeOverlay {{
+                background: {C.OVERLAY_BG};
+                border: 1px solid {C.BORDER_B};
+                border-radius: 16px;
+            }}
+        """)
+        fs = (f"QLineEdit {{ background: {C.SURFACE_SOFT}; color: {C.TEXT}; "
+              f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 4px 10px; }}"
+              f"QLineEdit:focus {{ border: 1px solid {C.PRI}; background: {C.PANEL}; }}")
+        for inp in (self._name_input, self._user_input, self._hex_input):
+            inp.setStyleSheet(fs)
+        if hasattr(self, "_df_btn"):
+            self._df_btn.setStyleSheet(f"""
+                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                    border: 1px solid {C.BORDER}; border-radius: 10px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+        if hasattr(self, "_cancel_btn"):
+            self._cancel_btn.setStyleSheet(f"""
+                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                    border: 1px solid {C.BORDER}; border-radius: 10px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+        self._refresh_theme_btns()
+        if hasattr(self, "_hud_toggle_btn"):
+            self._refresh_hud_toggle_btn()
+        if hasattr(self, "_live_toggle_btn"):
+            self._refresh_live_toggle_btn()
+        self._refresh_voice_btns()
+        self._refresh_model_cards()
+        cur_tab = "models" if self._stack.currentIndex() == 0 else "customise"
+        self.select_tab(cur_tab)
+        self.update()
 
     # ── tabs ─────────────────────────────────────────────────────────────────
     def select_tab(self, key: str) -> None:
@@ -585,12 +727,12 @@ class CustomizeOverlay(QWidget):
             if on:
                 tb.setStyleSheet(f"""
                     QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                        border: 1px solid {C.PRI}; border-radius: 3px; }}
+                        border: 1px solid {C.PRI}; border-radius: 10px; }}
                 """)
             else:
                 tb.setStyleSheet(f"""
-                    QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    QPushButton {{ background: {C.SURFACE_CARD}; color: {C.TEXT_MED};
+                        border: 1px solid {C.BORDER}; border-radius: 10px; }}
                     QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
                 """)
 
@@ -615,8 +757,8 @@ class CustomizeOverlay(QWidget):
                 card.setStyleSheet(f"""
                     QPushButton {{
                         background: {C.PRI_GHO};
-                        border: 1px solid {C.PRI};
-                        border-radius: 5px;
+                        border: 1.5px solid {C.PRI};
+                        border-radius: 12px;
                     }}
                 """)
                 badge.setText("●  ACTIVE")
@@ -624,11 +766,11 @@ class CustomizeOverlay(QWidget):
             else:
                 card.setStyleSheet(f"""
                     QPushButton {{
-                        background: rgba(0, 14, 22, 180);
+                        background: {C.SURFACE_CARD};
                         border: 1px solid {C.BORDER};
-                        border-radius: 5px;
+                        border-radius: 12px;
                     }}
-                    QPushButton:hover {{ border-color: {C.BORDER_B}; }}
+                    QPushButton:hover {{ border-color: {C.BORDER_B}; background: {C.SURFACE_SOFT}; }}
                 """)
                 badge.setText("CLICK TO ENABLE")
                 badge.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -643,7 +785,7 @@ class CustomizeOverlay(QWidget):
         self._toggle_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {C.PRI_GHO}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 4px;
+                border: 1px solid {C.PRI_BD}; border-radius: 12px;
             }}
             QPushButton:hover {{ border: 1px solid {C.PRI}; }}
         """)
@@ -663,20 +805,75 @@ class CustomizeOverlay(QWidget):
                 b.setChecked(on)
                 if not b.isEnabled():
                     b.setStyleSheet(f"""
-                        QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                            border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                        QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                            border: 1px solid {C.BORDER}; border-radius: 10px; }}
                     """)
                 elif on:
                     b.setStyleSheet(f"""
                         QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                            border: 1px solid {C.PRI}; border-radius: 3px; }}
+                            border: 1px solid {C.PRI}; border-radius: 10px; }}
                     """)
                 else:
                     b.setStyleSheet(f"""
-                        QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                            border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                        QPushButton {{ background: {C.PANEL}; color: {C.TEXT_MED};
+                            border: 1px solid {C.BORDER}; border-radius: 10px; }}
                         QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
                     """)
+
+    def _toggle_hud(self):
+        """Flip the floating pill and persist it immediately — like the other
+        quick toggles, this never waits for APPLY CHANGES."""
+        self._hud_on = not self._hud_on
+        self._refresh_hud_toggle_btn()
+        try:
+            from memory.config_manager import update_config
+            update_config(floating_hud_enabled=self._hud_on)
+        except Exception:
+            pass
+        self.hud_toggle_changed.emit(self._hud_on)
+
+    def _refresh_hud_toggle_btn(self):
+        b = self._hud_toggle_btn
+        if self._hud_on:
+            b.setText("●  ON")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                    border: 1px solid {C.PRI_BD}; border-radius: 11px; }}
+            """)
+        else:
+            b.setText("○  OFF")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 11px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+
+    def _toggle_live_screen(self):
+        """Flip continuous live screen perception immediately."""
+        self._live_screen_on = not self._live_screen_on
+        self._refresh_live_toggle_btn()
+        try:
+            from memory.config_manager import save_live_screen_enabled
+            save_live_screen_enabled(self._live_screen_on)
+        except Exception:
+            pass
+        self.live_screen_changed.emit(self._live_screen_on)
+
+    def _refresh_live_toggle_btn(self):
+        b = self._live_toggle_btn
+        if self._live_screen_on:
+            b.setText("●  ON")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                    border: 1px solid {C.PRI_BD}; border-radius: 11px; }}
+            """)
+        else:
+            b.setText("○  OFF")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 11px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
 
     # ── colour flow ──────────────────────────────────────────────────────────
     def _set_color(self, hx: str, update_wheel: bool = True, preview: bool = True):
@@ -711,7 +908,9 @@ class CustomizeOverlay(QWidget):
             self._set_color(t, update_wheel=True, preview=True)
 
     def _cancel(self):
-        # If a preview was applied, revert to the colour from launch
+        # If a theme or colour preview was applied, revert to launch state
+        if self.on_theme_preview and self._sel_theme != self._initial_theme:
+            self.on_theme_preview(self._initial_theme)
         if self.on_preview and self._sel_color != self._initial_color:
             self.on_preview(self._initial_color)
         self.hide()
@@ -719,6 +918,7 @@ class CustomizeOverlay(QWidget):
     def _save(self):
         name = self._name_input.text().strip() or "EVARIS"
         user = self._user_input.text().strip()
+        self.theme_changed.emit(self._sel_theme)
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
 
@@ -733,9 +933,9 @@ class PluginManagerOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             PluginManagerOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -768,8 +968,8 @@ class PluginManagerOverlay(QWidget):
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 10px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
@@ -812,10 +1012,10 @@ class PluginManagerOverlay(QWidget):
             btn.setText("ON")
             btn.setStyleSheet(f"""
                 QPushButton {{
-                    background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    background: {C.OK_BG}; color: {C.OK_FG};
+                    border: 1px solid {C.OK_BD}; border-radius: 12px; font-weight: bold;
                 }}
-                QPushButton:hover {{ background: #002010; }}
+                QPushButton:hover {{ background: {C.OK_HOV}; }}
             """)
         else:
             btn.setText("OFF")
@@ -874,9 +1074,9 @@ class ConfirmBanner(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ConfirmBanner {{
-                background: rgba(14, 3, 0, 250);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.ACC};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -912,7 +1112,7 @@ class ConfirmBanner(_HudOverlay):
         yes.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.ACC};
                 border: 1px solid {C.ACC}; border-radius: 3px; }}
-            QPushButton:hover {{ background: rgba(255,107,0,40); }}
+            QPushButton:hover {{ background: {C.PRI_GHO}; }}
         """)
         yes.clicked.connect(lambda: self.answered.emit(True))
         row.addWidget(yes)
@@ -972,9 +1172,9 @@ class AudioDeviceOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             AudioDeviceOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -993,11 +1193,11 @@ class AudioDeviceOverlay(_HudOverlay):
         lay.addWidget(sep)
 
         _combo_css = (
-            f"QComboBox {{ background: #000d12; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
+            f"QComboBox {{ background: {C.SURFACE_SOFT}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 4px 10px; }}"
             f"QComboBox:hover {{ border-color: {C.BORDER_B}; }}"
-            f"QComboBox QAbstractItemView {{ background: #000d12; color: {C.TEXT}; "
-            f"selection-background-color: {C.PRI_GHO}; border: 1px solid {C.BORDER}; }}"
+            f"QComboBox QAbstractItemView {{ background: {C.PANEL}; color: {C.TEXT}; "
+            f"selection-background-color: {C.PRI_GHO}; selection-color: {C.PRI}; border: 1px solid {C.BORDER}; }}"
         )
 
         _test_css = (
@@ -1063,7 +1263,7 @@ class AudioDeviceOverlay(_HudOverlay):
             meter.setTextVisible(False)
             meter.setFixedHeight(6)
             meter.setStyleSheet(
-                f"QProgressBar {{ background: #000d12; border: 1px solid {C.BORDER}; "
+                f"QProgressBar {{ background: {C.BAR_BG}; border: 1px solid {C.BORDER}; "
                 f"border-radius: 3px; }}"
                 f"QProgressBar::chunk {{ background: {C.PRI}; border-radius: 2px; }}")
             meter.hide()
@@ -1123,8 +1323,8 @@ class AudioDeviceOverlay(_HudOverlay):
             self._vol.setValue(int(_vol_now))
             self._vol.setFixedHeight(22)
             self._vol.setStyleSheet(
-                f"QSlider::groove:horizontal {{ background: #000d12; height: 4px; "
-                f"border: 1px solid {C.BORDER}; border-radius: 2px; }}"
+                f"QSlider::groove:horizontal {{ background: {C.BAR_BG}; height: 4px; "
+                f"border: none; border-radius: 2px; }}"
                 f"QSlider::sub-page:horizontal {{ background: {C.PRI_DIM}; "
                 f"border-radius: 2px; }}"
                 f"QSlider::handle:horizontal {{ background: {C.PRI}; width: 10px; "
@@ -1311,9 +1511,9 @@ class MemoryOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             MemoryOverlay {{
-                background: rgba(0, 6, 10, 246);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -1532,9 +1732,9 @@ class ClipboardPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ClipboardPanel {{
-                background: rgba(0, 8, 14, 248);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 14px;
             }}
         """)
         self.setFixedWidth(self._W)
@@ -1626,9 +1826,9 @@ class PluginSettingsOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             PluginSettingsOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 16px;
             }}
         """)
         self._sections = sections or []
@@ -1637,9 +1837,9 @@ class PluginSettingsOverlay(QWidget):
         self._status_labels: dict[str, QLabel] = {} # namespace -> status QLabel
         self._test_done.connect(self._on_test_done)
 
-        self._fs = (f"QLineEdit {{ background: #000d12; color: {C.TEXT}; "
-                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
-                    f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
+        self._fs = (f"QLineEdit {{ background: {C.SURFACE_SOFT}; color: {C.TEXT}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 4px 10px; }}"
+                    f"QLineEdit:focus {{ border: 1px solid {C.PRI}; background: {C.PANEL}; }}")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 16, 22, 16)
@@ -1734,10 +1934,10 @@ class PluginSettingsOverlay(QWidget):
                 w.setFont(hud_font(9))
                 w.setFixedHeight(30)
                 w.setStyleSheet(
-                    f"QComboBox {{ background: #000d12; color: {C.TEXT}; "
-                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 8px; }}"
-                    f"QComboBox QAbstractItemView {{ background: #000d12; color: {C.TEXT}; "
-                    f"selection-background-color: {C.PRI_GHO}; }}")
+                    f"QComboBox {{ background: {C.SURFACE_SOFT}; color: {C.TEXT}; "
+                    f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 2px 10px; }}"
+                    f"QComboBox QAbstractItemView {{ background: {C.PANEL}; color: {C.TEXT}; "
+                    f"selection-background-color: {C.PRI_GHO}; selection-color: {C.PRI}; }}")
                 if stored is not None:
                     w.setCurrentText(str(stored))
             elif ftype == "toggle":
@@ -1772,9 +1972,9 @@ class PluginSettingsOverlay(QWidget):
             ab.setFont(hud_font(8, QFont.Weight.Bold))
             ab.setCursor(Qt.CursorShape.PointingHandCursor)
             ab.setStyleSheet(f"""
-                QPushButton {{ background: #00091a; color: {C.PRI};
-                    border: 1px solid {C.PRI_DIM}; border-radius: 3px; }}
-                QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
+                QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                    border: 1px solid {C.PRI_BD}; border-radius: 10px; }}
+                QPushButton:hover {{ background: {C.PRI_HOV}; border-color: {C.PRI}; }}
             """)
             ab.clicked.connect(lambda _=False, n=ns: self._run_action(n))
             form.addWidget(ab)
@@ -1859,7 +2059,7 @@ class PluginSettingsOverlay(QWidget):
         if not lbl:
             return
         lbl.setText(msg)
-        color = C.PRI if ok else "#ff6b6b"
+        color = C.PRI if ok else C.ERR_FG
         lbl.setStyleSheet(f"color: {color}; background: transparent;")
 
 
@@ -1877,9 +2077,9 @@ class RemoteKeyOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             RemoteKeyOverlay {{
-                background: rgba(0, 4, 12, 0.95);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 14px;
+                border-radius: 18px;
             }}
         """)
         self._expiry          = time.time() + expiry_secs
@@ -1901,7 +2101,17 @@ class RemoteKeyOverlay(QWidget):
             w.setWordWrap(True)
             return w
 
-        lay.addWidget(_lbl("◈  REMOTE ACCESS", 12, True))
+        try:
+            from gui.widgets import ArcLogo
+            hdr_row = QHBoxLayout()
+            hdr_row.setSpacing(8)
+            hdr_row.addStretch()
+            hdr_row.addWidget(ArcLogo(self, size=26, badge=False))
+            hdr_row.addWidget(_lbl("REMOTE ACCESS", 12, True))
+            hdr_row.addStretch()
+            lay.addLayout(hdr_row)
+        except Exception:
+            lay.addWidget(_lbl("◈  REMOTE ACCESS", 12, True))
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet(f"color: {C.BORDER}; margin: 1px 0;")
         lay.addWidget(sep)
@@ -1940,7 +2150,7 @@ class RemoteKeyOverlay(QWidget):
         # cannot be reached and does not explain why is the single most
         # frustrating failure this app has.
         if bind_error:
-            lay.addWidget(_lbl("⚠  " + bind_error, 8, color="#f4b942"))
+            lay.addWidget(_lbl("⚠  " + bind_error, 8, color=C.WARN_FG))
 
         try:
             from dashboard.server import blocking_firewall_rules
@@ -1954,7 +2164,7 @@ class RemoteKeyOverlay(QWidget):
                 "and accept the Windows prompt, or remove the rules named "
                 + ", ".join(sorted({n for n, _ in _blocked}))
                 + " under Windows Defender Firewall → Inbound Rules.",
-                8, color="#f4b942")
+                8, color=C.WARN_FG)
             lay.addWidget(warn)
 
         sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
@@ -2078,16 +2288,16 @@ class RemoteKeyOverlay(QWidget):
         self._key_lbl.setText("CONNECTED")
         self._key_lbl.setStyleSheet(f"""
             color: {C.GREEN};
-            background: rgba(34,197,94,0.08);
-            border: 2px solid rgba(34,197,94,0.4);
-            border-radius: 8px;
+            background: {C.OK_BG};
+            border: 2px solid {C.OK_BD};
+            border-radius: 10px;
             padding: 6px 4px;
             letter-spacing: 4px;
         """)
         self._qr_label.setText("✓")
         self._qr_label.setFont(hud_font(54, QFont.Weight.Bold))
         self._qr_label.setStyleSheet(
-            "color: #00ff88; background: #001a0d; border-radius: 10px;"
+            f"color: {C.OK_FG}; background: {C.OK_BG}; border-radius: 12px;"
         )
         self._timer_lbl.setText("Phone connected — EVARIS ready")
         self._timer_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")

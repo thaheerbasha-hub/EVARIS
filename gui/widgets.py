@@ -39,7 +39,7 @@ from gui.theme import (
 
 from collections import deque
 
-from PyQt6.QtGui import QPolygonF, QTextBlockFormat, QTextCharFormat
+from PyQt6.QtGui import QPolygonF, QTextBlockFormat, QTextBlockUserData, QTextCharFormat
 
 from gui.style import (blend, chamfer, hud_font, px_font, scroll_css, with_alpha)
 
@@ -70,19 +70,19 @@ class MetricBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
 
-        p.setBrush(QBrush(qcol(C.PANEL2)))
-        p.setPen(QPen(qcol(C.BORDER_A), 1))
-        p.drawRoundedRect(QRectF(1, 1, W - 2, H - 2), 4, 4)
+        p.setBrush(QBrush(qcol(C.PANEL)))
+        p.setPen(QPen(qcol(C.BORDER), 1))
+        p.drawRoundedRect(QRectF(1, 1, W - 2, H - 2), 10, 10)
 
-        bar_h   = 4
-        bar_y   = H - bar_h - 5
-        bar_w   = W - 12
-        bar_x   = 6
+        bar_h   = 5
+        bar_y   = H - bar_h - 6
+        bar_w   = W - 16
+        bar_x   = 8
         fill_w  = int(bar_w * self._value / 100)
 
         p.setBrush(QBrush(qcol(C.BAR_BG)))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 2, 2)
+        p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 2.5, 2.5)
 
         if self._value > 85:
             bar_col = qcol(C.RED)
@@ -93,26 +93,34 @@ class MetricBar(QWidget):
 
         if fill_w > 0:
             p.setBrush(QBrush(bar_col))
-            p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 2, 2)
+            p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 2.5, 2.5)
 
-        p.setFont(hud_font(7, QFont.Weight.Bold))
+        p.setFont(hud_font(7, QFont.Weight.DemiBold))
         p.setPen(QPen(qcol(C.TEXT_DIM), 1))
         p.drawText(QRectF(8, 5, 50, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._label)
 
         p.setFont(hud_font(9, QFont.Weight.Bold))
         p.setPen(QPen(bar_col if self._text != "--" else qcol(C.TEXT_DIM), 1))
-        p.drawText(QRectF(0, 4, W - 6, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._text)
+        p.drawText(QRectF(0, 4, W - 8, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._text)
 
         p.end()
 
+class _MsgMeta(QTextBlockUserData):
+    """Stores bubble tag and block role on each QTextBlock so eviction never drifts."""
+    def __init__(self, tag: str, role: str):
+        super().__init__()
+        self.tag = tag
+        self.role = role
+
+
 class LogWidget(QTextEdit):
-    """The activity log, laid out as a transcript.
+    """The activity log, laid out as a rounded-bubble chat transcript.
 
     Every line still arrives as the plain "Speaker: text" string it always has
     — through append_log, from any thread — so nothing that writes to the log
-    or listens to it changes. What changed is the reading: the speaker becomes
-    a small label with the time beside it, and the words are typed out beneath
-    in the speaker's colour."""
+    or listens to it changes. SYS messages sit in soft light-gray rounded
+    bubbles; EVARIS/VISION responses sit in elevated white bubbles with a
+    coral-orange sender label."""
 
     _sig = pyqtSignal(str)
     # The short all-caps prefixes the app itself writes, shown as the label.
@@ -126,14 +134,16 @@ class LogWidget(QTextEdit):
         # the cap is twice the old one-block-per-line figure.
         self.document().setMaximumBlockCount(1200)
         self.document().setDocumentMargin(4)
-        self.setFont(px_font(13))
+        self.setFont(px_font(12.5))
         self.setFrameShape(QFrame.Shape.NoFrame)
+        self.viewport().setAutoFillBackground(False)
         self.setStyleSheet(f"""
             QTextEdit {{
                 background: transparent;
                 color: {C.TEXT};
                 border: none;
                 selection-background-color: {C.PRI_GHO};
+                selection-color: {C.TEXT};
             }}
         """ + scroll_css())
         self._queue: list[str] = []
@@ -143,6 +153,7 @@ class LogWidget(QTextEdit):
         self._tag     = "sys"
         self._fmt     = QTextCharFormat()
         self._ai_name_lc = "evaris"   # updated when assistant name changes
+        self.system_log_cb = None     # optional callable(tag, label, words)
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._sig.connect(self._enqueue)
@@ -151,6 +162,13 @@ class LogWidget(QTextEdit):
         self._sig.emit(text)
 
     def _enqueue(self, text: str):
+        tag, label, words = self._split(text)
+        if self.system_log_cb is not None and tag not in ("you", "ai"):
+            try:
+                self.system_log_cb(tag, label, words)
+            except Exception:
+                pass
+            return
         self._queue.append(text)
         if not self._typing:
             self._next()
@@ -174,14 +192,147 @@ class LogWidget(QTextEdit):
     def _colours(tag: str) -> tuple[QColor, QColor]:
         """(label colour, words colour) for a tag."""
         return {
-            "you":  (qcol(C.WHITE), qcol(C.WHITE)),
+            "you":  (QColor("#ff9a83"), qcol(C.YOU_BUBBLE_FG)),
             "ai":   (qcol(C.PRI), qcol(C.TEXT)),
-            "err":  (qcol(C.RED), qcol(C.RED)),
-            "file": (qcol(C.GREEN), qcol(C.TEXT)),
-            # SYS lines are the bulk of the log, so they sit back. TEXT_MED
-            # follows the theme and drops the contrast to a level you read past.
-            "sys":  (qcol(C.TEXT_DIM), qcol(C.TEXT_MED)),
+            "err":  (qcol(C.ERR_FG), qcol(C.ERR_TXT)),
+            "file": (qcol(C.OK_FG), qcol(C.TEXT)),
+            "sys":  (qcol(C.TEXT_DIM), qcol(C.TEXT)),
         }.get(tag, (qcol(C.TEXT_DIM), qcol(C.TEXT)))
+
+    def retheme(self) -> None:
+        """Re-apply bubble and message text colours immediately after a theme switch."""
+        self.setStyleSheet(f"""
+            QTextEdit {{
+                background: transparent;
+                color: {C.TEXT};
+                border: none;
+                selection-background-color: {C.PRI_GHO};
+                selection-color: {C.TEXT};
+            }}
+        """ + scroll_css())
+        doc = self.document()
+        if not doc.isEmpty():
+            from PyQt6.QtGui import QTextCursor
+            block = doc.begin()
+            time_col = qcol(C.TIME_FG)
+            while block.isValid():
+                meta = block.userData()
+                if isinstance(meta, _MsgMeta):
+                    label_col, text_col = self._colours(meta.tag)
+                    txt = block.text()
+                    cur = QTextCursor(block)
+                    if meta.role == "head":
+                        sep = txt.find("   ")
+                        if sep > 0:
+                            cur.setPosition(block.position())
+                            cur.setPosition(block.position() + sep, QTextCursor.MoveMode.KeepAnchor)
+                            cf = QTextCharFormat(); cf.setForeground(QBrush(label_col))
+                            cur.mergeCharFormat(cf)
+                            cur.setPosition(block.position() + sep)
+                            cur.setPosition(block.position() + len(txt), QTextCursor.MoveMode.KeepAnchor)
+                            tf = QTextCharFormat(); tf.setForeground(QBrush(time_col))
+                            cur.mergeCharFormat(tf)
+                    else:
+                        if len(txt) > 0:
+                            cur.setPosition(block.position())
+                            cur.setPosition(block.position() + len(txt), QTextCursor.MoveMode.KeepAnchor)
+                            bf = QTextCharFormat(); bf.setForeground(QBrush(text_col))
+                            cur.mergeCharFormat(bf)
+                block = block.next()
+            self._fmt.setForeground(QBrush(self._colours(self._tag)[1]))
+        self.viewport().update()
+
+    def _paint_bubbles(self) -> None:
+        doc = self.document()
+        if doc.isEmpty():
+            return
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        if vw <= 4 or vh <= 4:
+            return
+        sx = self.horizontalScrollBar().value()
+        sy = self.verticalScrollBar().value()
+        layout = doc.documentLayout()
+        if layout is None:
+            return
+
+        # Group consecutive (head, body) blocks belonging to one message
+        groups: list[tuple[str, QRectF]] = []
+        cur_tag = None
+        cur_rect: QRectF | None = None
+        block = doc.begin()
+        while block.isValid():
+            meta = block.userData()
+            br = layout.blockBoundingRect(block)
+            text_r = QRectF(br.left(), br.top(), br.width(), br.height())
+            if isinstance(meta, _MsgMeta):
+                if meta.role == "head":
+                    if cur_rect is not None and cur_tag is not None:
+                        groups.append((cur_tag, cur_rect))
+                    cur_tag = meta.tag
+                    cur_rect = text_r
+                else:
+                    if cur_tag == meta.tag and cur_rect is not None:
+                        cur_rect = cur_rect.united(text_r)
+                    else:
+                        if cur_rect is not None and cur_tag is not None:
+                            groups.append((cur_tag, cur_rect))
+                        cur_tag = meta.tag
+                        cur_rect = text_r
+            block = block.next()
+        if cur_rect is not None and cur_tag is not None:
+            groups.append((cur_tag, cur_rect))
+
+        if not groups:
+            return
+
+        p = QPainter(vp)
+        if not p.isActive():
+            return
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-sx, -sy)
+
+        for tag, r in groups:
+            if r.bottom() + 12 < sy or r.top() - 12 > sy + vh:
+                continue
+            bx = 3.0
+            bw = max(24.0, vw - 6.0)
+            card = QRectF(bx, r.top() - 7.0, bw, r.height() + 14.0)
+            rad = 12.0
+            if tag == "ai":
+                # Elevated response bubble with soft ambient shadow
+                p.setPen(Qt.PenStyle.NoPen)
+                sh_a = 42 if QColor(C.BG).lightnessF() < 0.5 else 11
+                p.setBrush(QColor(0, 0, 0, sh_a) if sh_a > 20 else QColor(15, 23, 42, 10))
+                p.drawRoundedRect(card.adjusted(-1.0, 1.5, 1.0, 3.0), rad + 1.0, rad + 1.0)
+                p.setBrush(QColor(0, 0, 0, int(sh_a * 0.7)) if sh_a > 20 else QColor(15, 23, 42, 14))
+                p.drawRoundedRect(card.adjusted(0.0, 1.0, 0.0, 2.0), rad, rad)
+                p.setBrush(qcol(C.AI_BUBBLE_BG))
+                p.setPen(QPen(qcol(C.AI_BUBBLE_BD), 1.0))
+                p.drawRoundedRect(card, rad, rad)
+            elif tag == "you":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(qcol(C.YOU_BUBBLE_BG))
+                p.drawRoundedRect(card, rad, rad)
+            elif tag == "err":
+                p.setBrush(qcol(C.ERR_BG))
+                p.setPen(QPen(qcol(C.ERR_BD), 1.0))
+                p.drawRoundedRect(card, rad, rad)
+            elif tag == "file":
+                p.setBrush(qcol(C.OK_BG))
+                p.setPen(QPen(qcol(C.OK_BD), 1.0))
+                p.drawRoundedRect(card, rad, rad)
+            else:
+                # SYS: soft rounded bubble
+                p.setBrush(qcol(C.SYS_BUBBLE_BG))
+                p.setPen(QPen(qcol(C.SYS_BUBBLE_BD), 1.0))
+                p.drawRoundedRect(card, rad, rad)
+
+        p.end()
+
+    def paintEvent(self, e):
+        self._paint_bubbles()
+        super().paintEvent(e)
 
     def _next(self):
         if not self._queue:
@@ -195,24 +346,35 @@ class LogWidget(QTextEdit):
         cur = self.textCursor()
         cur.movePosition(cur.MoveOperation.End)
         head = QTextBlockFormat()
+        head.setLeftMargin(10)
+        head.setRightMargin(10)
         if self.document().isEmpty():
+            head.setTopMargin(8)
             cur.setBlockFormat(head)
         else:
-            head.setTopMargin(9)
+            head.setTopMargin(22)
             cur.insertBlock(head)
+        cur.block().setUserData(_MsgMeta(tag, "head"))
+
         lf = QTextCharFormat()
-        lf.setFont(px_font(10, QFont.Weight.DemiBold, spacing=1.6))
+        lf.setFont(px_font(10, QFont.Weight.Bold, spacing=0.6))
         lf.setForeground(QBrush(label_col))
         cur.insertText(label, lf)
         sf = QTextCharFormat()
-        sf.setFont(px_font(10, mono=True))
-        sf.setForeground(QBrush(qcol(C.TEXT_DIM)))
+        sf.setFont(px_font(9.5, QFont.Weight.Medium, mono=True))
+        sf.setForeground(QBrush(qcol(C.TIME_FG)))
         cur.insertText("   " + time.strftime("%H:%M:%S"), sf)
+
         body = QTextBlockFormat()
-        body.setTopMargin(1)
+        body.setLeftMargin(10)
+        body.setRightMargin(10)
+        body.setTopMargin(2)
+        body.setBottomMargin(1)
         cur.insertBlock(body)
+        cur.block().setUserData(_MsgMeta(tag, "body"))
+
         self._fmt = QTextCharFormat()
-        self._fmt.setFont(px_font(13))
+        self._fmt.setFont(px_font(12.5))
         self._fmt.setForeground(QBrush(text_col))
         self.setTextCursor(cur)
         self.ensureCursorVisible()
@@ -226,8 +388,10 @@ class LogWidget(QTextEdit):
             self.setTextCursor(cur)
             self.ensureCursorVisible()
             self._pos += 1
+            self.viewport().update()
         else:
             self._tmr.stop()
+            self.viewport().update()
             QTimer.singleShot(20, self._next)
 
 _FILE_ICONS = {
@@ -357,10 +521,10 @@ class FileDropZone(QWidget):
         # asks which — a folder is what the coding model works on.
         menu = QMenu(self)
         menu.setStyleSheet(
-            f"QMenu {{ background: {C.DARK}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER_B}; }}"
-            f"QMenu::item {{ padding: 6px 18px; }}"
-            f"QMenu::item:selected {{ background: {C.PRI_GHO}; }}")
+            f"QMenu {{ background: {C.PANEL}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER_B}; border-radius: 10px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 7px 16px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {C.PRI_GHO}; color: {C.PRI}; }}")
         pick_file = menu.addAction("📄  Choose a file…")
         pick_dir = menu.addAction("📁  Choose a folder…  (for coding)")
         chosen = menu.exec(QCursor.pos())
@@ -410,18 +574,20 @@ class _DropCanvas(QWidget):
         W, H = self.width(), self.height()
 
         if z._current_file:
-            edge, fill = qcol(C.GREEN), blend(C.GREEN, 0.07)
+            edge, fill = qcol(C.GREEN_D), qcol(C.OK_BG)
         elif z._drag_over:
-            edge, fill = qcol(C.PRI), blend(C.PRI, 0.14)
+            edge, fill = qcol(C.PRI), qcol(C.PRI_GHO)
         elif z._hovering:
-            edge, fill = blend(C.PRI, 0.75), blend(C.PRI, 0.08)
+            edge, fill = qcol(C.PRI), qcol(C.DROP_HOV_BG)
         else:
-            edge, fill = blend(C.PRI, 0.38), blend(C.PRI, 0.04)
+            edge, fill = qcol(C.DASH_BD), qcol(C.SURFACE_SOFT)
         p.setBrush(QBrush(fill))
-        pen = QPen(edge, 1, Qt.PenStyle.SolidLine if z._current_file else Qt.PenStyle.DashLine)
-        pen.setDashOffset(z._dash_offset)
+        pen = QPen(edge, 1.3, Qt.PenStyle.SolidLine if z._current_file else Qt.PenStyle.CustomDashLine)
+        if not z._current_file:
+            pen.setDashPattern([4.0, 3.5])
+            pen.setDashOffset(z._dash_offset)
         p.setPen(pen)
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 7))
+        p.drawRoundedRect(QRectF(1.0, 1.0, W - 2.0, H - 2.0), 12.0, 12.0)
 
         if z._current_file:
             self._paint_file(p, W, H)
@@ -433,14 +599,15 @@ class _DropCanvas(QWidget):
 
     def _paint_idle(self, p, W, H, hover):
         cy = H / 2
-        p.setPen(QPen(qcol(C.PRI) if hover else blend(C.PRI, 0.8), 1.6))
-        p.drawLine(QLineF(14, cy, 26, cy))
-        p.drawLine(QLineF(20, cy - 6, 20, cy + 6))
-        p.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.4))
+        icon_col = qcol(C.PRI) if hover else qcol(C.TEXT_DIM)
+        p.setPen(QPen(icon_col, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QLineF(14, cy, 24, cy))
+        p.drawLine(QLineF(19, cy - 5, 19, cy + 5))
+        p.setFont(px_font(10.5, QFont.Weight.DemiBold, spacing=0.5))
         p.setPen(QPen(qcol(C.TEXT) if hover else qcol(C.TEXT_MED)))
-        p.drawText(QRectF(36, 0, W - 44, H), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText("DROP A FILE OR FOLDER  ·  OR CLICK",
-                                              Qt.TextElideMode.ElideRight, int(W - 44)))
+        p.drawText(QRectF(32, 0, W - 40, H), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText("DROP A FILE OR FOLDER · OR CLICK TO BROWSE…",
+                                              Qt.TextElideMode.ElideRight, int(W - 40)))
 
     def _paint_drag_over(self, p, W, H):
         p.setFont(px_font(12, QFont.Weight.DemiBold, spacing=2))
@@ -499,9 +666,9 @@ class _CameraPreview(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             _CameraPreview {{
-                background: rgba(0, 6, 10, 242);
-                border: 1px solid {C.PRI};
-                border-radius: 6px;
+                background: {C.PANEL};
+                border: 1px solid {C.BORDER_B};
+                border-radius: 14px;
             }}
         """)
         self.setFixedWidth(self._W)
@@ -564,18 +731,17 @@ class _CameraPreview(QWidget):
 # re-themes live with the accent picker at no cost.
 
 class HoloPanel(QWidget):
-    """A glass "screen": a translucent panel with two cut corners, lit edges and
-    a header strip carrying a title and a short code. Children go in `body`;
-    small buttons can sit at the right of the header (add_header_widget)."""
+    """A crisp white rounded card with a subtle drop shadow, bold charcoal
+    title, and smooth pill-shaped header badge."""
 
-    HEADER = 30
+    HEADER = 34
 
-    def __init__(self, title: str = "", code: str = "", parent=None, pad: int = 10):
+    def __init__(self, title: str = "", code: str = "", parent=None, pad: int = 12):
         super().__init__(parent)
         self._title, self._code = str(title or ""), str(code or "")
         self._header_widgets: list[QWidget] = []
         self.body = QVBoxLayout(self)
-        top = self.HEADER + 5 if title else pad
+        top = self.HEADER + 8 if title else pad
         self.body.setContentsMargins(pad + 2, top, pad + 2, pad + 2)
         self.body.setSpacing(6)
 
@@ -610,7 +776,7 @@ class HoloPanel(QWidget):
             if w.isHidden():
                 continue
             x -= w.width()
-            w.move(int(x), int((self.HEADER - w.height()) / 2 + 2))
+            w.move(int(x), int((self.HEADER - w.height()) / 2 + 5))
             x -= 6
 
     def paintEvent(self, _):
@@ -619,43 +785,55 @@ class HoloPanel(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        cut = 11
-        g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0.0, blend(C.PRI, 0.11))
-        g.setColorAt(0.20, blend(C.PRI, 0.06))
-        g.setColorAt(1.0, blend(C.PRI, 0.035))
-        p.setBrush(QBrush(g))
-        p.setPen(QPen(blend(C.PRI, 0.34), 1.1))
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), cut))
-        # lit edges: the two chamfers and a short run along from each
-        p.setPen(QPen(blend(C.PRI, 0.92), 1.7))
-        p.drawLine(QLineF(0.5, cut + 0.5, cut + 0.5, 0.5))
-        p.drawLine(QLineF(cut + 0.5, 0.5, cut + 44, 0.5))
-        p.drawLine(QLineF(W - 0.5, H - cut - 0.5, W - cut - 0.5, H - 0.5))
-        p.drawLine(QLineF(W - cut - 0.5, H - 0.5, W - cut - 34, H - 0.5))
+        rad = 16.0
+        card = QRectF(2.0, 1.5, max(1.0, W - 4.0), max(1.0, H - 5.0))
+
+        # Subtle soft drop shadow (compositor-free, zero lag on live updates)
+        dark = QColor(C.BG).lightnessF() < 0.5
+        sh_rgb = (0, 0, 0) if dark else (15, 23, 42)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(*sh_rgb, 36 if dark else 7))
+        p.drawRoundedRect(card.adjusted(-1.5, 2.0, 1.5, 3.5), rad + 1.5, rad + 1.5)
+        p.setBrush(QColor(*sh_rgb, 52 if dark else 11))
+        p.drawRoundedRect(card.adjusted(-0.5, 1.0, 0.5, 2.2), rad + 0.5, rad + 0.5)
+        p.setBrush(QColor(*sh_rgb, 60 if dark else 13))
+        p.drawRoundedRect(card.adjusted(0.0, 0.8, 0.0, 1.4), rad, rad)
+
+        # Card surface + subtle hairline border
+        p.setBrush(qcol(C.PANEL))
+        p.setPen(QPen(qcol(C.CARD_BD), 1.0))
+        p.drawRoundedRect(card, rad, rad)
+
         if self._title:
+            # Small vertical accent bar
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(qcol(C.PRI)))
-            p.drawRect(QRectF(12, 11, 3, 10))
+            p.setBrush(qcol(C.TEXT))
+            p.drawRoundedRect(QRectF(14, 15.5, 2.8, 12.0), 1.4, 1.4)
+
             right = self._header_right()
             code_w = 0.0
             if self._code:
-                p.setFont(px_font(10, mono=True))
-                code_w = p.fontMetrics().horizontalAdvance(self._code) + 8
-                p.setPen(QPen(blend(C.PRI, 0.5)))
-                p.drawText(QRectF(right - code_w, 6, code_w, 20),
-                           Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._code)
-            p.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.8))
-            p.setPen(QPen(qcol(C.PRI)))
-            room = max(10.0, right - code_w - 26)
-            p.drawText(QRectF(21, 6, room, 20), Qt.AlignmentFlag.AlignVCenter,
+                p.setFont(px_font(9.5, QFont.Weight.DemiBold, spacing=0.5))
+                tw_c = p.fontMetrics().horizontalAdvance(self._code)
+                pill_w = tw_c + 16.0
+                pill_h = 19.0
+                pill_r = QRectF(right - pill_w, 12.0, pill_w, pill_h)
+                code_w = pill_w + 8.0
+                p.setBrush(qcol(C.SURFACE_SOFT))
+                p.setPen(QPen(qcol(C.BORDER), 1.0))
+                p.drawRoundedRect(pill_r, pill_h / 2.0, pill_h / 2.0)
+                p.setPen(QPen(qcol(C.TEXT_DIM)))
+                p.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, self._code)
+
+            p.setFont(px_font(11.5, QFont.Weight.Bold, spacing=0.5))
+            p.setPen(QPen(qcol(C.TEXT)))
+            room = max(10.0, right - code_w - 28.0)
+            p.drawText(QRectF(23, 11.0, room, 21.0), Qt.AlignmentFlag.AlignVCenter,
                        p.fontMetrics().elidedText(self._title, Qt.TextElideMode.ElideRight, int(room)))
-            lg = QLinearGradient(12, 0, W - 12, 0)
-            lg.setColorAt(0.0, with_alpha(C.PRI, 0.55))
-            lg.setColorAt(0.6, with_alpha(C.PRI, 0.12))
-            lg.setColorAt(1.0, with_alpha(C.PRI, 0.0))
-            p.setPen(QPen(QBrush(lg), 1))
-            p.drawLine(QLineF(12, self.HEADER, W - 12, self.HEADER))
+
+            # Subtle divider under header
+            p.setPen(QPen(qcol(C.DIVIDER), 1.0))
+            p.drawLine(QLineF(14.0, self.HEADER + 3.0, W - 14.0, self.HEADER + 3.0))
         p.end()
 
 
@@ -680,14 +858,14 @@ class PanelText:
 
 
 class RingGauge(QWidget):
-    """A 270° dial: graduations, a track, the value arc with a soft glow, the
-    figure in the middle and the label in the gauge's open mouth."""
+    """Clean circular ring gauge: light gray track, vibrant coral-orange arc,
+    bold charcoal reading in the centre, and secondary label beneath."""
 
     def __init__(self, label: str, parent=None):
         super().__init__(parent)
         self._label = label
         self._v, self._text = 0.0, "--"
-        self.setMinimumSize(70, 74)
+        self.setMinimumSize(72, 82)
 
     def set_value(self, pct: float, text: str) -> None:
         v = max(0.0, min(100.0, float(pct)))
@@ -702,48 +880,54 @@ class RingGauge(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        r = min(W - 4, H - 4) / 2
-        cx, cy = W / 2, H / 2
+        label_h = 18.0
+        avail_h = max(36.0, H - label_h)
+        diam = max(34.0, min(W - 14.0, avail_h - 8.0))
+        stroke = max(4.5, min(6.5, diam * 0.105))
+        ar = (diam - stroke) / 2.0
+        cx, cy = W / 2.0, avail_h / 2.0 + 1.0
         na = self._text in ("N/A", "--")
-        col = (blend(C.PRI, 0.5) if na else qcol(C.RED) if self._v > 85
-               else qcol(C.ACC) if self._v > 65 else qcol(C.PRI))
-        maj, mnr = [], []
-        for i in range(37):
-            a = math.radians(225 - i * 7.5)
-            ca, sa = math.cos(a), -math.sin(a)
-            if i % 6 == 0:
-                maj.append(QLineF(cx + ca * r * 0.80, cy + sa * r * 0.80, cx + ca * r * 0.98, cy + sa * r * 0.98))
-            else:
-                mnr.append(QLineF(cx + ca * r * 0.90, cy + sa * r * 0.90, cx + ca * r * 0.98, cy + sa * r * 0.98))
-        p.setPen(QPen(blend(C.PRI, 0.40), 1.2))
-        p.drawLines(maj)
-        p.setPen(QPen(blend(C.PRI, 0.16), 1))
-        p.drawLines(mnr)
-        ar = r * 0.70
-        box = QRectF(cx - ar, cy - ar, ar * 2, ar * 2)
-        track = QPen(blend(C.PRI, 0.13), 5)
-        track.setCapStyle(Qt.PenCapStyle.FlatCap)
+        col = (qcol(C.BAR_BG) if na else qcol(C.RED) if self._v > 88 else qcol(C.PRI))
+
+        # Subtle soft circular disc shadow inside the panel
+        dark = QColor(C.BG).lightnessF() < 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 40) if dark else QColor(15, 23, 42, 8))
+        disc_r = ar + stroke / 2.0 + 1.0
+        p.drawEllipse(QPointF(cx, cy + 1.5), disc_r, disc_r)
+        p.setBrush(qcol(C.PANEL2 if dark else C.PANEL))
+        p.drawEllipse(QPointF(cx, cy), ar + stroke / 2.0, ar + stroke / 2.0)
+
+        box = QRectF(cx - ar, cy - ar, ar * 2.0, ar * 2.0)
+        # Full 360° track
+        track = QPen(qcol(C.BAR_BG), stroke)
+        track.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(track)
-        p.drawArc(box, 225 * 16, -270 * 16)
-        span = int(-270 * 16 * self._v / 100)
-        if span:
-            glow = QPen(with_alpha(col, 0.22), 11)
-            glow.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.drawArc(box, 0, 360 * 16)
+
+        # Progress arc clockwise from 12 o'clock
+        span = int(round(-360.0 * 16.0 * self._v / 100.0))
+        if not na and span:
+            glow = QPen(with_alpha(col, 0.16), stroke + 4.0)
+            glow.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(glow)
-            p.drawArc(box, 225 * 16, span)
-            arc = QPen(col, 5)
-            arc.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.drawArc(box, 90 * 16, span)
+            arc = QPen(col, stroke)
+            arc.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(arc)
-            p.drawArc(box, 225 * 16, span)
-        p.setPen(QPen(blend(C.PRI, 0.25), 1))
-        ir = r * 0.52
-        p.drawEllipse(QRectF(cx - ir, cy - ir, ir * 2, ir * 2))
-        p.setFont(px_font(max(10, r * 0.30), QFont.Weight.DemiBold, mono=True))
-        p.setPen(QPen(qcol(C.TEXT_DIM) if na else qcol(C.WHITE)))
-        p.drawText(QRectF(cx - r, cy - r * 0.24, r * 2, r * 0.46), Qt.AlignmentFlag.AlignCenter, self._text)
-        p.setFont(px_font(max(8, r * 0.16), QFont.Weight.DemiBold, spacing=1.4))
-        p.setPen(QPen(blend(col, 0.9)))
-        p.drawText(QRectF(cx - r, cy + r * 0.66, r * 2, r * 0.3), Qt.AlignmentFlag.AlignCenter, self._label)
+            p.drawArc(box, 90 * 16, span)
+
+        # Reading centered inside circle
+        p.setFont(px_font(max(10.5, ar * 0.56), QFont.Weight.Bold))
+        p.setPen(QPen(qcol(C.TEXT_DIM) if na else qcol(C.TEXT)))
+        p.drawText(QRectF(cx - ar, cy - ar, ar * 2.0, ar * 2.0), Qt.AlignmentFlag.AlignCenter, self._text)
+
+        # Label neatly centered underneath
+        p.setFont(px_font(max(8.5, min(10.0, diam * 0.165)), QFont.Weight.DemiBold, spacing=0.6))
+        p.setPen(QPen(qcol(C.TEXT_DIM)))
+        p.drawText(QRectF(0, cy + ar + stroke / 2.0 + 3.0, W, label_h),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, self._label)
         p.end()
 
 
@@ -768,7 +952,7 @@ class Sparkline(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        p.setPen(QPen(blend(C.PRI, 0.10), 1))
+        p.setPen(QPen(qcol(C.DIVIDER), 1))
         for i in range(1, 4):
             p.drawLine(QLineF(0, H * i / 4, W, H * i / 4))
         for i in range(1, 8):
@@ -789,14 +973,14 @@ class Sparkline(QWidget):
         area.lineTo(pts[0].x(), H)
         area.closeSubpath()
         g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0, with_alpha(C.PRI, 0.35))
+        g.setColorAt(0, with_alpha(C.PRI, 0.24))
         g.setColorAt(1, with_alpha(C.PRI, 0.0))
         p.fillPath(area, QBrush(g))
-        p.setPen(QPen(qcol(C.PRI), 1.5))
+        p.setPen(QPen(qcol(C.PRI), 1.8))
         p.drawPath(path)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(qcol(C.WHITE)))
-        p.drawEllipse(pts[-1], 2.5, 2.5)
+        p.setPen(QPen(qcol(C.PANEL), 1.5))
+        p.setBrush(QBrush(qcol(C.PRI)))
+        p.drawEllipse(pts[-1], 3.2, 3.2)
         p.end()
 
 
@@ -806,7 +990,7 @@ class DataRow(QWidget):
     def __init__(self, key: str, value: str = "--", colour: str | None = None, parent=None):
         super().__init__(parent)
         self._key, self._value, self._colour = key, value, colour
-        self.setFixedHeight(20)
+        self.setFixedHeight(22)
 
     def set_value(self, value: str, colour: str | None = None) -> None:
         if value == self._value and colour == self._colour:
@@ -819,17 +1003,17 @@ class DataRow(QWidget):
         if not p.isActive():
             return
         W, H = self.width(), self.height()
-        p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=1.2))
+        p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=0.5))
         p.setPen(QPen(qcol(C.TEXT_DIM)))
         kw = p.fontMetrics().horizontalAdvance(self._key) + 6
         p.drawText(QRectF(0, 0, W, H), Qt.AlignmentFlag.AlignVCenter, self._key)
-        p.setFont(px_font(11, QFont.Weight.Medium, mono=True))
+        p.setFont(px_font(11, QFont.Weight.Bold))
         room = max(10, int(W - kw - 12))
         value = p.fontMetrics().elidedText(self._value, Qt.TextElideMode.ElideRight, room)
         vw = p.fontMetrics().horizontalAdvance(value) + 6
         p.setPen(QPen(qcol(_pal(self._colour) or C.TEXT)))
         p.drawText(QRectF(0, 0, W, H), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, value)
-        p.setPen(QPen(blend(C.PRI, 0.22), 1, Qt.PenStyle.DotLine))
+        p.setPen(QPen(qcol(C.BORDER), 1, Qt.PenStyle.DotLine))
         if W - vw > kw:
             p.drawLine(QLineF(kw, H / 2 + 3, W - vw, H / 2 + 3))
         p.end()
@@ -875,10 +1059,14 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
         if kind == "mic_off":
             p.drawLine(QLineF(cx - s * 0.8, cy - s * 0.8, cx + s * 0.8, cy + s * 0.8))
     elif kind == "stop":
-        p.drawRect(QRectF(cx - s * 0.45, cy - s * 0.45, s * 0.9, s * 0.9))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(col))
+        p.drawRoundedRect(QRectF(cx - s * 0.48, cy - s * 0.48, s * 0.96, s * 0.96), 2.0, 2.0)
     elif kind == "send":
-        p.drawPolygon(QPolygonF([QPointF(cx - s * 0.6, cy - s * 0.7), QPointF(cx + s * 0.75, cy),
-                                 QPointF(cx - s * 0.6, cy + s * 0.7), QPointF(cx - s * 0.3, cy)]))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(col))
+        p.drawPolygon(QPolygonF([QPointF(cx - s * 0.58, cy - s * 0.65), QPointF(cx + s * 0.72, cy),
+                                 QPointF(cx - s * 0.58, cy + s * 0.65), QPointF(cx - s * 0.28, cy)]))
     elif kind == "plus":
         p.drawLine(QLineF(cx - s * 0.6, cy, cx + s * 0.6, cy))
         p.drawLine(QLineF(cx, cy - s * 0.6, cx, cy + s * 0.6))
@@ -893,7 +1081,8 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
 
 
 class IconButton(QPushButton):
-    """A painted button: chamfered frame, a line icon, and optional words.
+    """Modern painted button: soft rounded squares / circles for icon buttons,
+    full pill shapes for primary actions (MIC ACTIVE, INTERRUPT).
 
     setText/text are kept so code that labels a button keeps working; the
     words are painted, never drawn by Qt's own button style."""
@@ -903,6 +1092,9 @@ class IconButton(QPushButton):
         super().__init__(parent)
         self._kind, self._label, self._colour = kind, str(text or ""), colour
         self._compact = not text
+        self._solid_bg: str | None = None
+        self._text_col: str | None = None
+        self._icon_col: str | None = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if self._compact:
@@ -913,12 +1105,16 @@ class IconButton(QPushButton):
         self.setStyleSheet("QPushButton { background: transparent; border: none; }")
 
     def set_look(self, kind: str | None = None, text: str | None = None,
-                 colour: str | None = None) -> None:
+                 colour: str | None = None, fill_bg: str | None = None,
+                 text_col: str | None = None, icon_col: str | None = None) -> None:
         if kind is not None:
             self._kind = kind
         if text is not None:
             self._label = str(text)
         self._colour = colour
+        self._solid_bg = fill_bg
+        self._text_col = text_col
+        self._icon_col = icon_col
         self.update()
 
     def setText(self, text) -> None:          # noqa: N802 - Qt naming
@@ -942,75 +1138,138 @@ class IconButton(QPushButton):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        col = qcol(_pal(self._colour) or C.PRI)
-        if not self.isEnabled():
-            col = qcol(C.TEXT_DIM)
         hot = self.underMouse() or self.isChecked() or self.isDown()
-        p.setBrush(QBrush(blend(col, 0.20 if self.isDown() else 0.15 if hot else 0.06)))
-        p.setPen(QPen(blend(col, 0.8 if hot else 0.42), 1))
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 6))
+        pressed = self.isDown()
+
         if self._compact:
-            paint_icon(p, self._kind, QRectF(W * 0.26, H * 0.26, W * 0.48, H * 0.48), col)
+            if self._kind == "send":
+                # Circular send button inside the pill Command input
+                bg = qcol(C.PRI_DIM) if pressed else (qcol(C.PRI) if hot else qcol(C.SEND_IDLE_BG))
+                if not self.isEnabled():
+                    bg = qcol(C.BAR_BG)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(bg)
+                p.drawEllipse(QRectF(1.0, 1.0, W - 2.0, H - 2.0))
+                paint_icon(p, self._kind, QRectF(W * 0.27, H * 0.27, W * 0.46, H * 0.46), QColor("#ffffff"))
+            elif self._kind == "close":
+                bg = qcol(C.SURFACE_HOVER if hot else C.SURFACE_SOFT)
+                p.setBrush(bg)
+                p.setPen(QPen(qcol(C.BORDER_B if hot else C.BORDER), 1.0))
+                p.drawEllipse(QRectF(0.5, 0.5, W - 1.0, H - 1.0))
+                paint_icon(p, self._kind, QRectF(W * 0.29, H * 0.29, W * 0.42, H * 0.42),
+                           qcol(C.TEXT if hot else C.TEXT_DIM))
+            else:
+                # Header icon buttons (Settings, Controls, Fullscreen): soft rounded square
+                bg = qcol(C.SURFACE_HOVER) if pressed else qcol(C.SURFACE_SOFT if hot else C.PANEL2)
+                if self.isChecked():
+                    bg = qcol(C.PRI_GHO)
+                bd = qcol(C.PRI) if self.isChecked() else qcol(C.BORDER_B if hot else C.BORDER)
+                ic = qcol(C.PRI) if self.isChecked() else qcol(C.TEXT if hot else C.ICON_FG)
+                if not self.isEnabled():
+                    ic = qcol(C.TEXT_DIM)
+                p.setBrush(bg)
+                p.setPen(QPen(bd, 1.0))
+                p.drawRoundedRect(QRectF(0.5, 0.5, W - 1.0, H - 1.0), 10.0, 10.0)
+                paint_icon(p, self._kind, QRectF(W * 0.26, H * 0.26, W * 0.48, H * 0.48), ic)
         else:
-            paint_icon(p, self._kind, QRectF(11, (H - 15) / 2, 15, 15), col)
-            p.setFont(px_font(11, QFont.Weight.DemiBold, spacing=1.6))
-            p.setPen(QPen(col))
-            room = max(10, W - 44)
-            p.drawText(QRectF(34, 0, room, H), Qt.AlignmentFlag.AlignVCenter,
-                       p.fontMetrics().elidedText(self._label, Qt.TextElideMode.ElideRight, room))
+            # Full pill-shaped action buttons (MIC ACTIVE, INTERRUPT)
+            rad = (H - 3.0) / 2.0
+            pill = QRectF(1.0, 1.0, W - 2.0, H - 3.0)
+            if self._solid_bg:
+                base_bg = QColor(_pal(self._solid_bg) or self._solid_bg)
+            else:
+                base_bg = qcol(_pal(self._colour) or C.PRI)
+            if not self.isEnabled():
+                base_bg = qcol(C.BAR_BG)
+            elif pressed:
+                base_bg = base_bg.darker(114)
+            elif hot:
+                base_bg = base_bg.lighter(108)
+
+            # Soft ambient pill shadow
+            sh_col = QColor(base_bg)
+            sh_col.setAlpha(48 if self.isEnabled() else 0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(sh_col)
+            p.drawRoundedRect(pill.adjusted(0.0, 2.0, 0.0, 2.5), rad, rad)
+
+            p.setBrush(base_bg)
+            p.drawRoundedRect(pill, rad, rad)
+
+            txt_c = QColor(_pal(self._text_col) if self._text_col else "#ffffff")
+            ico_c = QColor(_pal(self._icon_col) if self._icon_col else "#ffffff")
+            if not self.isEnabled():
+                txt_c = ico_c = qcol(C.TEXT_DIM)
+
+            p.setFont(px_font(10.5, QFont.Weight.Bold, spacing=0.8))
+            fm = p.fontMetrics()
+            label = fm.elidedText(self._label, Qt.TextElideMode.ElideRight, max(10, W - 38))
+            tw = fm.horizontalAdvance(label)
+            gap = 7.0
+            ico_sz = 14.0
+            total = ico_sz + gap + tw
+            sx = max(12.0, (W - total) / 2.0)
+            paint_icon(p, self._kind, QRectF(sx, pill.center().y() - ico_sz / 2.0, ico_sz, ico_sz), ico_c)
+            p.setPen(QPen(txt_c))
+            p.drawText(QRectF(sx + ico_sz + gap, pill.top(), W - (sx + ico_sz + gap) - 8.0, pill.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
         p.end()
 
 
 class ArcLogo(QWidget):
-    """The EVARIS 4-pointed cosmic star badge at the left of the header."""
+    """Official transparent EVARIS logo displayed in the header, floating HUD, and dialogs."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, size: int = 38, badge: bool = False):
         super().__init__(parent)
-        self.setFixedSize(36, 36)
+        self._sz = max(16, int(size))
+        self._badge = bool(badge)
+        self._pm_cache: QPixmap | None = None
+        self._pm_key: tuple[int, float, bool] | None = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(self._sz, self._sz)
+
+    def _pixmap_for(self, dpr: float) -> QPixmap:
+        key = (self._sz, round(float(dpr), 2), self._badge)
+        if self._pm_cache is not None and self._pm_key == key:
+            return self._pm_cache
+        try:
+            from core.branding import evaris_logo_pixmap
+            pm = evaris_logo_pixmap(self._sz, dpr=dpr, badge=self._badge)
+        except Exception:
+            pm = QPixmap()
+        self._pm_cache = pm
+        self._pm_key = key
+        return pm
 
     def paintEvent(self, _):
         p = QPainter(self)
         if not p.isActive():
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx = cy = 18.0
-        g = QRadialGradient(cx, cy, 17)
-        g.setColorAt(0.0, with_alpha(C.PRI, 0.48))
-        g.setColorAt(0.6, with_alpha(C.PRI, 0.14))
-        g.setColorAt(1.0, with_alpha(C.PRI, 0.0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(g))
-        p.drawEllipse(QPointF(cx, cy), 17, 17)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        p.setBrush(QBrush(blend(C.PRI, 0.08)))
-        p.setPen(QPen(with_alpha(C.PRI, 0.72), 1.4))
-        p.drawEllipse(QPointF(cx, cy), 14, 14)
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w * 0.5, h * 0.5
+        dpr = max(1.0, float(self.devicePixelRatioF())) if hasattr(self, "devicePixelRatioF") else 1.0
 
-        # 4-pointed cosmic star
-        outer = 10.2
-        inner = 2.6
-        star = QPainterPath()
-        star.moveTo(cx, cy - outer)
-        star.quadTo(cx + inner * 0.45, cy - inner * 0.45, cx + outer, cy)
-        star.quadTo(cx + inner * 0.45, cy + inner * 0.45, cx, cy + outer)
-        star.quadTo(cx - inner * 0.45, cy + inner * 0.45, cx - outer, cy)
-        star.quadTo(cx - inner * 0.45, cy - inner * 0.45, cx, cy - outer)
-        p.setBrush(QBrush(qcol(C.WHITE)))
-        p.setPen(QPen(qcol(C.PRI), 1.1))
-        p.drawPath(star)
+        pm = self._pixmap_for(dpr)
+        if not pm.isNull():
+            draw_sz = max(12.0, min(w, h))
+            target = QRectF(cx - draw_sz * 0.5, cy - draw_sz * 0.5, draw_sz, draw_sz)
+            p.drawPixmap(target, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
         p.end()
 
 
 class StateChip(QWidget):
-    """What the assistant is doing, in the middle of the header."""
+    """Glowing coral-orange pill badge in the centre of the header."""
 
-    _COLOURS = {"LISTENING": "PRI", "SPEAKING": "ACC", "THINKING": "ACC2",
+    _COLOURS = {"LISTENING": "PRI", "SPEAKING": "PRI_DIM", "THINKING": "ACC2",
                 "PROCESSING": "ACC2", "MUTED": "MUTED_C"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._state = "INITIALISING"
-        self.setFixedSize(196, 34)
+        self.setFixedSize(214, 44)
 
     def set_state(self, state: str) -> None:
         state = str(state or "").upper()
@@ -1025,27 +1284,52 @@ class StateChip(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
         col = qcol(getattr(C, self._COLOURS.get(self._state, "PRI")))
-        p.setBrush(QBrush(blend(col, 0.10)))
-        p.setPen(QPen(blend(col, 0.55), 1))
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 9, ("tl", "tr", "br", "bl")))
-        g = QRadialGradient(22, H / 2, 10)
-        g.setColorAt(0, with_alpha(col, 0.9))
-        g.setColorAt(1, with_alpha(col, 0.0))
+        pill = QRectF(8.0, 5.0, W - 16.0, H - 10.0)
+        rad = pill.height() / 2.0
+
+        # Soft glowing halo around the pill
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(g))
-        p.drawEllipse(QPointF(22, H / 2), 10, 10)
-        p.setBrush(QBrush(col))
-        p.drawEllipse(QPointF(22, H / 2), 3.5, 3.5)
-        p.setFont(px_font(12, QFont.Weight.DemiBold, spacing=2.6))
-        p.setPen(QPen(col))
-        p.drawText(QRectF(38, 0, W - 44, H), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(self._state, Qt.TextElideMode.ElideRight, int(W - 44)))
+        for expand, alpha in ((5.0, 18), (3.0, 34), (1.5, 48)):
+            gc = QColor(col)
+            gc.setAlpha(alpha)
+            p.setBrush(gc)
+            p.drawRoundedRect(pill.adjusted(-expand, -expand * 0.7, expand, expand * 0.9),
+                              rad + expand, rad + expand)
+
+        # Solid vibrant pill body
+        grad = QLinearGradient(pill.left(), pill.top(), pill.right(), pill.bottom())
+        grad.setColorAt(0.0, col.lighter(106))
+        grad.setColorAt(1.0, col)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(pill, rad, rad)
+
+        # Center dot + label cleanly inside the pill
+        p.setFont(px_font(11.5, QFont.Weight.Bold, spacing=1.8))
+        fm = p.fontMetrics()
+        label = fm.elidedText(self._state, Qt.TextElideMode.ElideRight, int(pill.width() - 48.0))
+        tw = fm.horizontalAdvance(label)
+        dot_gap = 12.0
+        total_w = 7.2 + dot_gap + tw
+        dot_x = pill.center().x() - total_w / 2.0 + 3.6
+        dot_y = pill.center().y()
+        dg = QRadialGradient(dot_x, dot_y, 8.5)
+        dg.setColorAt(0.0, QColor(255, 255, 255, 230))
+        dg.setColorAt(0.55, QColor(255, 255, 255, 90))
+        dg.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(QBrush(dg))
+        p.drawEllipse(QPointF(dot_x, dot_y), 8.5, 8.5)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QPointF(dot_x, dot_y), 3.6, 3.6)
+
+        p.setPen(QPen(QColor("#ffffff")))
+        tx = dot_x + 3.6 + dot_gap
+        p.drawText(QRectF(tx, pill.top(), max(10.0, pill.right() - tx - 8.0), pill.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
         p.end()
 
 
 class HeaderBar(QWidget):
-    """The header's ground: a faint wash, and a bright rule along the bottom
-    that is brightest in the middle, under the state chip."""
+    """Clean light header bar with a subtle bottom hairline."""
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -1053,26 +1337,20 @@ class HeaderBar(QWidget):
             return
         W, H = self.width(), self.height()
         g = QLinearGradient(0, 0, 0, H)
-        g.setColorAt(0, blend(C.PRI, 0.06))
-        g.setColorAt(1, qcol(C.BG))
+        g.setColorAt(0.0, qcol(C.HEADER_TOP))
+        g.setColorAt(1.0, qcol(C.BG))
         p.fillRect(self.rect(), QBrush(g))
-        lg = QLinearGradient(0, 0, W, 0)
-        lg.setColorAt(0.0, with_alpha(C.PRI, 0.05))
-        lg.setColorAt(0.5, with_alpha(C.PRI, 0.9))
-        lg.setColorAt(1.0, with_alpha(C.PRI, 0.05))
-        p.setPen(QPen(QBrush(lg), 1))
-        p.drawLine(QLineF(0, H - 1.5, W, H - 1.5))
-        p.setPen(QPen(qcol(C.PRI), 2))
-        p.drawLine(QLineF(W / 2 - 70, H - 1.5, W / 2 + 70, H - 1.5))
+        p.setPen(QPen(qcol(C.BORDER), 1.0))
+        p.drawLine(QLineF(0, H - 0.5, W, H - 0.5))
         p.end()
 
 
 class StatusStrip(QWidget):
-    """The footer: status dots with labels on the left, one line on the right."""
+    """Clean light footer bar with dark readable status items and shortcuts."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(26)
+        self.setFixedHeight(28)
         self._items: list[tuple[str, str]] = []
         self._right = ""
 
@@ -1092,25 +1370,25 @@ class StatusStrip(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        p.fillRect(self.rect(), blend(C.PRI, 0.03))
-        p.setPen(QPen(blend(C.PRI, 0.2), 1))
+        p.fillRect(self.rect(), qcol(C.FOOTER_BG))
+        p.setPen(QPen(qcol(C.BORDER), 1.0))
         p.drawLine(QLineF(0, 0.5, W, 0.5))
-        p.setFont(px_font(9.5, QFont.Weight.DemiBold, spacing=1.4))
+        p.setFont(px_font(9.5, QFont.Weight.DemiBold, spacing=0.6))
         fm = p.fontMetrics()
-        right_w = fm.horizontalAdvance(self._right) + 14
-        x = 14.0
+        right_w = fm.horizontalAdvance(self._right) + 18
+        x = 16.0
         for label, colour in self._items:
             w = fm.horizontalAdvance(label)
-            if x + w + 11 > W - right_w - 10:
+            if x + w + 12 > W - right_w - 10:
                 break
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(qcol(_pal(colour) or C.PRI)))
-            p.drawEllipse(QPointF(x + 3, H / 2), 2.6, 2.6)
-            p.setPen(QPen(qcol(C.TEXT_MED)))
-            p.drawText(QRectF(x + 11, 0, w + 4, H), Qt.AlignmentFlag.AlignVCenter, label)
-            x += w + 34
+            p.drawEllipse(QPointF(x + 3.0, H / 2.0), 3.0, 3.0)
+            p.setPen(QPen(qcol(C.TEXT)))
+            p.drawText(QRectF(x + 11.0, 0, w + 4, H), Qt.AlignmentFlag.AlignVCenter, label)
+            x += w + 32.0
         p.setPen(QPen(qcol(C.TEXT_DIM)))
-        p.drawText(QRectF(0, 0, W - 14, H), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+        p.drawText(QRectF(0, 0, W - 16, H), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                    self._right)
         p.end()
 
@@ -1124,11 +1402,11 @@ def _pal(colour):
 
 
 class CommandFrame(QWidget):
-    """The frame the command line sits in; it lights up while the line has focus."""
+    """White pill-shaped frame the command input sits in; glows softly coral on focus."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(40)
+        self.setFixedHeight(42)
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_focus)
@@ -1147,9 +1425,22 @@ class CommandFrame(QWidget):
         W, H = self.width(), self.height()
         fw = QApplication.focusWidget()
         focus = fw is not None and self.isAncestorOf(fw)
-        p.setBrush(QBrush(blend(C.PRI, 0.10 if focus else 0.06)))
-        p.setPen(QPen(blend(C.PRI, 0.95 if focus else 0.5), 1))
-        p.drawPolygon(chamfer(QRectF(0.5, 0.5, W - 1, H - 1), 8))
+        pill = QRectF(1.5, 1.5, W - 3.0, H - 4.0)
+        rad = pill.height() / 2.0
+
+        # Subtle soft drop shadow / focus halo
+        dark = QColor(C.BG).lightnessF() < 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        if focus:
+            p.setBrush(with_alpha(C.PRI, 0.22 if dark else 0.16))
+            p.drawRoundedRect(pill.adjusted(-2.0, -1.5, 2.0, 2.0), rad + 2.0, rad + 2.0)
+        else:
+            p.setBrush(QColor(0, 0, 0, 38) if dark else QColor(15, 23, 42, 9))
+            p.drawRoundedRect(pill.adjusted(0.0, 1.2, 0.0, 2.0), rad, rad)
+
+        p.setBrush(qcol(C.PANEL2 if dark else C.PANEL))
+        p.setPen(QPen(qcol(C.PRI) if focus else qcol(C.BORDER), 1.3 if focus else 1.0))
+        p.drawRoundedRect(pill, rad, rad)
         p.end()
 
 
@@ -1195,48 +1486,57 @@ class RoutineRow(QWidget):
         if not p.isActive() or not r:
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        W = self.width()
+        W, H = self.width(), self.height()
         on = bool(r.get("enabled"))
         col = qcol(C.GREEN if on else C.TEXT_DIM)
-        if self.underMouse():
-            p.fillRect(self.rect(), blend(C.PRI, 0.08))
+        card = QRectF(0.5, 0.5, W - 1.0, H - 1.0)
+        p.setBrush(qcol(C.ROW_HOVER if self.underMouse() else C.SURFACE_CARD))
+        p.setPen(QPen(qcol(C.BORDER_B if self.underMouse() else C.ROW_BD), 1.0))
+        p.drawRoundedRect(card, 10.0, 10.0)
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(col))
-        p.drawEllipse(QPointF(5, 11), 3, 3)
+        p.drawEllipse(QPointF(11, 13), 2.8, 2.8)
 
-        sx = W - self.SWITCH_W
-        p.setPen(QPen(blend(col, 0.75 if on else 0.45), 1))
-        p.setBrush(QBrush(blend(col, 0.22 if on else 0.05)))
-        p.drawRoundedRect(QRectF(sx + 0.5, 4.5, self.SWITCH_W - 1, 13), 6.5, 6.5)
+        sx = W - self.SWITCH_W - 8
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(col))
-        p.drawEllipse(QRectF(sx + self.SWITCH_W - 12 if on else sx + 3, 7, 9, 8))
+        p.setBrush(qcol(C.GREEN if on else C.BAR_BG))
+        p.drawRoundedRect(QRectF(sx, 6.0, self.SWITCH_W, 14.0), 7.0, 7.0)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(QRectF(sx + self.SWITCH_W - 12.0 if on else sx + 2.0, 8.0, 10.0, 10.0))
 
-        p.setFont(px_font(11, QFont.Weight.DemiBold))
-        p.setPen(QPen(qcol(C.WHITE if on else C.TEXT_DIM)))
-        room = max(10, int(W - 14 - self.SWITCH_W - 8))
-        p.drawText(QRectF(14, 1, room, 20), Qt.AlignmentFlag.AlignVCenter,
+        p.setFont(px_font(10.5, QFont.Weight.DemiBold))
+        p.setPen(QPen(qcol(C.TEXT if on else C.TEXT_DIM)))
+        room = max(10, int(W - 22 - self.SWITCH_W - 14))
+        p.drawText(QRectF(19, 3, room, 19), Qt.AlignmentFlag.AlignVCenter,
                    p.fontMetrics().elidedText(r.get("name") or "", Qt.TextElideMode.ElideRight, room))
 
-        p.setFont(px_font(10))
+        p.setFont(px_font(9.5))
         p.setPen(QPen(qcol(C.TEXT_DIM)))
-        p.drawText(QRectF(14, 21, W - 14, 16), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(r.get("_when") or "", Qt.TextElideMode.ElideRight, int(W - 14)))
+        p.drawText(QRectF(19, 21, W - 26, 15), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(r.get("_when") or "", Qt.TextElideMode.ElideRight, int(W - 26)))
         p.end()
 
 
 class TaskRow(QWidget):
-    """One background task in the TASKS panel: a status dot, the title, how much
-    of its budget it has used, and the last thing it reported. Click to see it."""
+    """One background task in the TASKS panel: soft rounded card with status pill badge."""
 
     clicked = pyqtSignal(str)
     _COLOURS = {"running": "PRI", "queued": "TEXT_DIM", "scheduled": "ACC2",
                 "waiting_quota": "ACC", "done": "GREEN", "failed": "RED", "cancelled": "TEXT_DIM"}
+    _PILLS = {
+        "done":          ("OK_BG",   "OK_FG"),
+        "failed":        ("ERR_BG",  "ERR_FG"),
+        "waiting_quota": ("WAIT_BG", "WAIT_FG"),
+        "running":       ("PRI_GHO", "PRI"),
+        "scheduled":     ("WARN_BG", "WARN_FG"),
+        "queued":        ("BAR_BG",  "TEXT_DIM"),
+        "cancelled":     ("BAR_BG",  "TEXT_DIM"),
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(46)
+        self.setFixedHeight(52)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._task: dict | None = None
 
@@ -1273,38 +1573,56 @@ class TaskRow(QWidget):
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
-        col = qcol(getattr(C, self._COLOURS.get(t["status"], "PRI")))
-        if self.underMouse():
-            p.fillRect(self.rect(), blend(C.PRI, 0.08))
+        st = t["status"]
+        col = qcol(getattr(C, self._COLOURS.get(st, "PRI")))
+        bg_key, fg_key = self._PILLS.get(st, ("SURFACE_SOFT", "TEXT_DIM"))
+        pill_bg, pill_fg = _pal(bg_key), _pal(fg_key)
+
+        card = QRectF(0.5, 0.5, W - 1.0, H - 1.0)
+        p.setBrush(qcol(C.ROW_HOVER if self.underMouse() else C.SURFACE_CARD))
+        p.setPen(QPen(qcol(C.BORDER_B if self.underMouse() else C.ROW_BD), 1.0))
+        p.drawRoundedRect(card, 11.0, 11.0)
+
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(col))
-        p.drawEllipse(QPointF(5, 10), 3, 3)
+        p.drawEllipse(QPointF(11.0, 15.0), 2.8, 2.8)
 
-        p.setFont(px_font(10, mono=True))
+        # Smooth pill-shaped status badge
+        p.setFont(px_font(8.5, QFont.Weight.Bold, spacing=0.4))
         state = self._state_text(t)
-        sw = p.fontMetrics().horizontalAdvance(state) + 4
-        p.setPen(QPen(col))
-        p.drawText(QRectF(W - sw, 1, sw, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, state)
+        pw = p.fontMetrics().horizontalAdvance(state) + 14.0
+        ph = 17.0
+        pill = QRectF(W - pw - 8.0, 6.5, pw, ph)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(pill_bg))
+        p.drawRoundedRect(pill, ph / 2.0, ph / 2.0)
+        p.setPen(QPen(QColor(pill_fg)))
+        p.drawText(pill, Qt.AlignmentFlag.AlignCenter, state)
 
-        p.setFont(px_font(11, QFont.Weight.DemiBold))
-        p.setPen(QPen(qcol(C.WHITE)))
-        room = max(10, int(W - 16 - sw - 6))
-        p.drawText(QRectF(14, 1, room, 18), Qt.AlignmentFlag.AlignVCenter,
+        p.setFont(px_font(10.5, QFont.Weight.DemiBold))
+        p.setPen(QPen(qcol(C.TEXT)))
+        room = max(10, int(W - 20 - pw - 14))
+        p.drawText(QRectF(19, 5, room, 20), Qt.AlignmentFlag.AlignVCenter,
                    p.fontMetrics().elidedText(t.get("title") or "", Qt.TextElideMode.ElideRight, room))
 
+        # Slim rounded progress bar
         budget = max(1.0, t["budget"]["minutes"] * 60.0)
-        frac = 1.0 if t["status"] == "done" else min(1.0, t["used"]["seconds"] / budget)
-        p.fillRect(QRectF(14, 22, W - 14, 3), blend(C.PRI, 0.12))
+        frac = 1.0 if st == "done" else min(1.0, t["used"]["seconds"] / budget)
+        bar_w = max(8.0, W - 28.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(qcol(C.BAR_BG))
+        p.drawRoundedRect(QRectF(19, 27, bar_w, 3.0), 1.5, 1.5)
         if frac > 0:
-            p.fillRect(QRectF(14, 22, (W - 14) * frac, 3), col)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(19, 27, bar_w * frac, 3.0), 1.5, 1.5)
 
         last = ""
         for ev in reversed(t.get("events") or []):
-            if ev.get("kind") in ("progress", "tool", "note", "finding") or t["status"] in ("failed", "waiting_quota"):
+            if ev.get("kind") in ("progress", "tool", "note", "finding") or st in ("failed", "waiting_quota"):
                 last = ev.get("text") or ""
                 break
-        p.setFont(px_font(10))
+        p.setFont(px_font(9.5))
         p.setPen(QPen(qcol(C.TEXT_DIM)))
-        p.drawText(QRectF(14, 27, W - 14, 16), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(last, Qt.TextElideMode.ElideRight, int(W - 14)))
+        p.drawText(QRectF(19, 32, W - 26, 16), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(last, Qt.TextElideMode.ElideRight, int(W - 26)))
         p.end()

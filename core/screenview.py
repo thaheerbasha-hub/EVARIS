@@ -117,12 +117,37 @@ _HAS_PADDLEOCR = installed("paddleocr")
 _HAS_OCR = _HAS_RAPIDOCR or _HAS_PADDLEOCR
 
 
+_mss_tls = threading.local()
+_scale_cache: tuple[float, float] = (0.0, 1.0)
+
+
 def _mss():
-    """A screen grabber. mss 10 renamed its class to MSS and deprecated the
-    lowercase factory; both are accepted so an older install keeps working."""
+    """Thread-local reusable screen grabber (avoids reopening GDI handles per call)."""
+    sct = getattr(_mss_tls, "sct", None)
+    if sct is not None:
+        return sct
     import mss
     factory = getattr(mss, "MSS", None) or mss.mss
-    return factory()
+    sct = factory()
+    _mss_tls.sct = sct
+    return sct
+
+
+class _BorrowMss:
+    """No-op context manager around the thread-local mss handle so existing
+    `with _mss() as sct:` callers keep working without closing the shared handle."""
+    def __init__(self) -> None:
+        self._sct = _mss()
+
+    def __enter__(self):
+        return self._sct
+
+    def __exit__(self, *_a):
+        return False
+
+
+def _mss_ctx():
+    return _BorrowMss()
 
 
 # ---------------------------------------------------------------------------
@@ -690,21 +715,28 @@ class View:
 # impossible bug to find from a log.
 # ---------------------------------------------------------------------------
 def _physical_to_logical() -> float:
-    """Multiply a physical pixel coordinate by this to get a clickable one."""
-    if not (_HAS_PYAUTOGUI and _HAS_MSS):
-        return 1.0
-    try:
-        import pyautogui
-        with _mss() as sct:
-            mons = sct.monitors
-        primary = mons[1] if len(mons) > 1 else mons[0]
-        logical_w, _ = pyautogui.size()
-        physical_w = float(primary.get("width") or 0)
-        if physical_w > 0:
-            return float(logical_w) / physical_w
-    except Exception:
-        pass
-    return 1.0
+    """Multiply a physical pixel coordinate by this to get a clickable one.
+    Cached briefly (5 s) so repeated looks don't re-query mss/pyautogui every call.
+    """
+    global _scale_cache
+    now = time.monotonic()
+    if now - _scale_cache[0] < 5.0:
+        return _scale_cache[1]
+    val = 1.0
+    if _HAS_PYAUTOGUI and _HAS_MSS:
+        try:
+            import pyautogui
+            with _mss_ctx() as sct:
+                mons = sct.monitors
+            primary = mons[1] if len(mons) > 1 else mons[0]
+            logical_w, _ = pyautogui.size()
+            physical_w = float(primary.get("width") or 0)
+            if physical_w > 0:
+                val = float(logical_w) / physical_w
+        except Exception:
+            val = 1.0
+    _scale_cache = (now, val)
+    return val
 
 
 def _logical_screen() -> tuple[int, int, int, int]:
@@ -1541,7 +1573,7 @@ def _digest_pixels() -> str:
         import PIL.Image
         # Every monitor, not the primary one: a surface with no tree on the
         # second screen has to be able to settle too.
-        with _mss() as sct:
+        with _mss_ctx() as sct:
             shot = sct.grab(sct.monitors[0])
         image = PIL.Image.frombytes("RGB", shot.size, shot.rgb).convert("L")
         image = image.resize((48, 48), PIL.Image.BILINEAR)
@@ -1620,7 +1652,7 @@ def monitors() -> list[dict]:
     if not _HAS_MSS:
         return [dict(_NO_MONITOR)]
     try:
-        with _mss() as sct:
+        with _mss_ctx() as sct:
             return [{"left": int(m["left"]), "top": int(m["top"]),
                      "width": int(m["width"]), "height": int(m["height"])}
                     for m in sct.monitors]
@@ -1665,7 +1697,7 @@ def capture(monitor: Optional[dict] = None) -> tuple[Any, dict, float]:
     import PIL.Image
 
     monitor = dict(monitor or monitor_rect())
-    with _mss() as sct:
+    with _mss_ctx() as sct:
         shot = sct.grab({"left": monitor["left"], "top": monitor["top"],
                          "width": monitor["width"], "height": monitor["height"]})
     image = PIL.Image.frombytes("RGB", shot.size, shot.rgb)

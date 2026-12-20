@@ -33,8 +33,8 @@ from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap,
                          QRadialGradient)
 
-_DISPLAY = ["Bahnschrift", "Segoe UI", "SF Pro Display", "Helvetica Neue",
-            "Noto Sans", "DejaVu Sans"]
+_DISPLAY = ["Inter", "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI",
+            "SF Pro Display", "Helvetica Neue", "Noto Sans", "DejaVu Sans"]
 
 _PITCH = math.radians(17.0)     # the camera looks down at the platform
 _CAM_D = 4.2                    # perspective distance, in core radii

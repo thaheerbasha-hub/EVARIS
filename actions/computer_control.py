@@ -174,73 +174,216 @@ def _user_profile() -> dict:
     return {}
 
 def _type(text: str, interval: float = 0.03) -> str:
-    _require_pyautogui()
-    time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
-    return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    """Type via guarded, Unicode-safe, interruptible screenact (no pyautogui drift)."""
+    from core import screenact
+    act = screenact.type_text(str(text if text is not None else ""))
+    if act.ok:
+        return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    return f"Type blocked: {act.error or str(act)}"
 
 
-def _smart_type(text: str, clear_first: bool = True) -> str:
-    _require_pyautogui()
-    if clear_first:
-        _clear_field()
-        time.sleep(0.1)
+def _smart_type(text: str, clear_first: bool = True, description: str = "") -> str:
+    from core import screenact
+    from core.input_arbiter import ActionCancelled, arbiter
+    from core.live_screen import live_screen
 
-    if len(text) > 20 and _require_pyperclip():
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
+    target = None
+    if description:
+        live_screen.boost(6.0)
+        with arbiter.action("smart_type") as token:
+            try:
+                gt = live_screen.locate_element(description, token=token)
+                if gt is None:
+                    return f"Element not found on screen: '{description}'"
+                fresh, why = live_screen.verify_fresh(gt)
+                if not fresh:
+                    if why.startswith("yielded:"):
+                        return f"Type cancelled ({why})"
+                    gt = live_screen.locate_element(description, token=token)
+                    if gt is None:
+                        return f"Element disappeared after UI update: '{description}'"
+                target = gt.element if gt.element is not None else screenact.Point(
+                    gt.point[0], gt.point[1], origin=gt.origin, label=gt.label,
+                )
+            except ActionCancelled as e:
+                return f"Type aborted: {e.reason}"
 
-    pyautogui.typewrite(text, interval=0.04)
-    return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    base_fr = live_screen.latest()
+    act = screenact.type_text(str(text if text is not None else ""), target=target, clear_first=bool(clear_first))
+    if not act.ok:
+        return f"Smart-type blocked: {act.error or str(act)}"
+    suffix = ""
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                region=target.rect if (target is not None and hasattr(target, "rect")) else None,
+                timeout_s=0.45,
+            )
+            suffix = f" [verified: {rep.reason}]" if rep.changed else " [no visible change yet]"
+        except Exception:
+            pass
+    return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}{suffix}"
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
-    _require_pyautogui()
+    """Click via guarded, tagged SendInput + live verification."""
+    from core import screenact
+    from core.live_screen import live_screen
+
+    live_screen.ensure_started(wait_first_frame_s=0.25)
+    live_screen.boost(6.0)
+    base_fr = live_screen.latest()
     if x is not None and y is not None:
-        pyautogui.click(x, y, button=button, clicks=clicks)
-        return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
-    pyautogui.click(button=button, clicks=clicks)
-    return f"Clicked at current position [{button}]"
+        px, py = int(round(float(x))), int(round(float(y)))
+        target = screenact.Point(px, py, origin="vision", label=f"({px},{py})")
+        region = (max(0, px - 48), max(0, py - 48), 96, 96)
+    else:
+        cx, cy = (base_fr.cursor if base_fr else (0, 0))
+        target = screenact.Point(cx, cy, origin="user", label="current cursor")
+        region = (max(0, cx - 48), max(0, cy - 48), 96, 96)
+
+    act = screenact.click(target, button=button, clicks=clicks)
+    if not act.ok:
+        return f"Click blocked: {act.error or str(act)}"
+    verdict = ""
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                region=region,
+                timeout_s=0.65,
+            )
+            verdict = f" [verified: {rep.reason}]" if rep.changed else " [no visible change]"
+        except Exception:
+            pass
+    kind = "Double-clicked" if clicks == 2 else ("Right-clicked" if button == "right" else "Clicked")
+    return f"{kind} {act.point} [{button}]{verdict}"
 
 
 def _hotkey(*keys) -> str:
-    _require_pyautogui()
-    pyautogui.hotkey(*keys)
-    return f"Hotkey: {'+'.join(keys)}"
+    from core import screenact
+    from core.live_screen import live_screen
+    live_screen.boost(5.0)
+    base_fr = live_screen.latest()
+    chord = "+".join(str(k).strip() for k in keys if str(k).strip())
+    act = screenact.press(chord)
+    if not act.ok:
+        return f"Hotkey blocked: {act.error or str(act)}"
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                timeout_s=0.5,
+            )
+            if rep.changed:
+                return f"Hotkey: {act.target} [verified: {rep.reason}]"
+        except Exception:
+            pass
+    return f"Hotkey: {act.target}"
 
 
 def _press(key: str) -> str:
-    _require_pyautogui()
-    pyautogui.press(key)
-    return f"Pressed: {key}"
+    from core import screenact
+    from core.live_screen import live_screen
+    live_screen.boost(5.0)
+    base_fr = live_screen.latest()
+    act = screenact.press(str(key or "enter"))
+    if not act.ok:
+        return f"Key blocked: {act.error or str(act)}"
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                timeout_s=0.45,
+            )
+            if rep.changed:
+                return f"Pressed: {act.target} [verified: {rep.reason}]"
+        except Exception:
+            pass
+    return f"Pressed: {act.target}"
 
 
-def _scroll(direction: str = "down", amount: int = 3) -> str:
-    _require_pyautogui()
-    vertical   = direction in ("up", "down")
-    amount     = max(1, min(60, abs(int(amount))))
-    # `amount` is wheel notches. pyautogui counts 1/120 of a notch on Windows and
-    # whole notches elsewhere, so "scroll 3" moved the page by nothing on Windows.
-    units      = amount * 120 if sys.platform == "win32" else amount
-    clicks     = units if direction in ("up", "right") else -units
-    pyautogui.scroll(clicks) if vertical else pyautogui.hscroll(clicks)
+def _scroll(direction: str = "down", amount: int = 3, description: str = "") -> str:
+    from core import screenact
+    from core.input_arbiter import ActionCancelled, arbiter
+    from core.live_screen import live_screen
+
+    live_screen.boost(5.0)
+    target = None
+    if description:
+        try:
+            with arbiter.action("scroll_locate") as token:
+                gt = live_screen.locate_element(description, token=token)
+                if gt is not None:
+                    target = gt.element if gt.element is not None else screenact.Point(
+                        gt.point[0], gt.point[1], origin=gt.origin, label=gt.label,
+                    )
+        except ActionCancelled as e:
+            return f"Scroll aborted: {e.reason}"
+
+    base_fr = live_screen.latest()
+    act = screenact.scroll(direction=direction, amount=amount, target=target)
+    if not act.ok:
+        return f"Scroll blocked: {act.error or str(act)}"
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                timeout_s=0.45,
+            )
+            if rep.changed:
+                return f"Scrolled {direction} ×{amount} [verified: {rep.reason}]"
+        except Exception:
+            pass
     return f"Scrolled {direction} ×{amount}"
 
 
-def _move(x: int, y: int, duration: float = 0.3) -> str:
-    _require_pyautogui()
-    pyautogui.moveTo(x, y, duration=duration)
-    return f"Mouse → ({x}, {y})"
+def _move(x: int, y: int, duration: float = 0.2) -> str:
+    from core import screenact
+    from core.live_screen import live_screen
+    live_screen.boost(4.0)
+    act = screenact.hover(screenact.Point(int(x), int(y), origin="vision", label=f"({x},{y})"))
+    if not act.ok:
+        return f"Move blocked: {act.error or str(act)}"
+    return f"Mouse → ({act.point[0]}, {act.point[1]})"
 
 
-def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
-    _require_pyautogui()
-    pyautogui.moveTo(x1, y1, duration=0.2)
-    pyautogui.dragTo(x2, y2, duration=duration, button="left")
-    return f"Dragged ({x1},{y1}) → ({x2},{y2})"
+def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.35) -> str:
+    from core import screenact
+    from core.live_screen import live_screen
+    live_screen.boost(5.0)
+    base_fr = live_screen.latest()
+    act = screenact.drag(
+        screenact.Point(int(x1), int(y1), origin="vision", label="drag start"),
+        screenact.Point(int(x2), int(y2), origin="vision", label="drag end"),
+        duration=duration,
+    )
+    if not act.ok:
+        return f"Drag blocked: {act.error or str(act)}"
+    verdict = ""
+    if base_fr is not None:
+        try:
+            rep = live_screen.wait_for_change(
+                base_fr.frame_id,
+                since_hwnd=base_fr.fg_hwnd,
+                since_title=base_fr.fg_title,
+                timeout_s=0.55,
+            )
+            verdict = f" [verified: {rep.reason}]" if rep.changed else " [no visible change]"
+        except Exception:
+            pass
+    return f"Dragged ({x1},{y1}) → ({x2},{y2}){verdict}"
 
 
 def _clipboard_get() -> str:
@@ -271,11 +414,13 @@ def _screenshot(save_path: str | None = None) -> str:
 
 
 def _clear_field() -> str:
-    _require_pyautogui()
-    select_key = "command" if _get_os() == "mac" else "ctrl"
-    pyautogui.hotkey(select_key, "a")
-    time.sleep(0.1)
-    pyautogui.press("delete")
+    from core import screenact
+    a1 = screenact.press("ctrl+a")
+    if not a1.ok:
+        return f"Clear blocked: {a1.error or str(a1)}"
+    a2 = screenact.press("delete")
+    if not a2.ok:
+        return f"Clear blocked: {a2.error or str(a2)}"
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
@@ -460,50 +605,99 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     )
 
 
-def _screen_find(description: str) -> tuple[int, int] | None:
-    api_key = _get_api_key()
-    if not api_key:
-        print("[ComputerControl] ⚠️ No API key for screen_find")
+def _screen_find_element(description: str):
+    """Find a named on-screen control using the live perception cache first."""
+    desc = (description or "").strip()
+    if not desc:
         return None
-
     try:
-        from google import genai
-        from google.genai import types as gtypes
+        from core.live_screen import live_screen
+        gt = live_screen.locate_element(desc, allow_vision=False, allow_ocr_refine=False)
+        if gt is not None and gt.element is not None:
+            return gt.element
+    except Exception as e:
+        print(f"[ComputerControl] live tree lookup failed: {e}")
+    return None
 
-        _require_pyautogui()
-        w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
-        img.save(buf, format="PNG")
-        image_bytes = buf.getvalue()
 
-        prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
-            f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
-        )
-
-        from core import gemini
-        response = gemini.call(
-            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
-            tier=gemini.FAST, timeout_ms=20_000,
-        )
-        if response is None:
-            return None
-
-        text = (response.text or "").strip()
-        if "NOT_FOUND" in text.upper():
-            return None
-
-        match = re.search(r"(\d+)\s*,\s*(\d+)", text)
-        if match:
-            return int(match.group(1)), int(match.group(2))
-
+def _screen_find(description: str) -> tuple[int, int] | None:
+    """Locate via live stream + normalized [0..1000] cloud bbox grounding."""
+    try:
+        from core.live_screen import live_screen
+        gt = live_screen.locate_element(description, allow_vision=True, allow_ocr_refine=True)
+        if gt is not None:
+            return int(gt.point[0]), int(gt.point[1])
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
-
     return None
+
+
+def _live_grounded_click(description: str, *, button: str = "left", clicks: int = 1) -> str:
+    """Locate -> staleness check (with 1 live re-ground) -> tagged click -> live verify."""
+    from core import screenact
+    from core.input_arbiter import ActionCancelled, arbiter
+    from core.live_screen import live_screen
+
+    desc = (description or "").strip()
+    if not desc:
+        return "No element description provided."
+
+    live_screen.ensure_started(wait_first_frame_s=0.6)
+    live_screen.boost(6.0)
+
+    try:
+        with arbiter.action(f"screen_click:{desc[:24]}") as token:
+            gt = live_screen.locate_element(desc, allow_vision=True, allow_ocr_refine=True, token=token)
+            if gt is None:
+                return f"Element not found on live screen: '{desc}'"
+
+            # Staleness guard: never click outdated coordinates if UI shifted during inference
+            fresh, why = live_screen.verify_fresh(gt)
+            if not fresh:
+                if why.startswith("yielded:"):
+                    return f"Click cancelled ({why}) — user has control."
+                print(f"[ComputerControl] ↻ Re-grounding '{desc}' (stale: {why})")
+                gt = live_screen.locate_element(desc, allow_vision=True, allow_ocr_refine=True, token=token)
+                if gt is None:
+                    return f"Element disappeared after UI changed: '{desc}'"
+                fresh2, why2 = live_screen.verify_fresh(gt)
+                if not fresh2:
+                    if why2.startswith("yielded:"):
+                        return f"Click cancelled ({why2}) — user has control."
+                    return f"Screen kept changing before click could land safely ({why2}); aborted."
+
+            arbiter.check(token)
+            target = (
+                gt.element
+                if gt.element is not None
+                else screenact.Point(gt.point[0], gt.point[1], origin=gt.origin, label=gt.label or desc)
+            )
+            act = screenact.click(
+                target,
+                button=button,
+                clicks=clicks,
+                expect_process=gt.fg_app,
+            )
+            if not act.ok:
+                return f"Click on '{desc}' blocked: {act.error or str(act)}"
+
+            # Closed-loop live verification directly from the stream (no extra screenshot!)
+            rep = live_screen.wait_for_change(
+                gt.frame_id,
+                since_hwnd=gt.fg_hwnd,
+                since_title=gt.fg_title,
+                region=gt.bbox,
+                timeout_s=0.85,
+                token=token,
+            )
+            warn = f" warn: {'; '.join(act.warnings)}" if act.warnings else ""
+            verdict = f"verified ({rep.reason}, {rep.elapsed_ms:.0f}ms)" if rep.changed else "unverified (no visible change)"
+            return (
+                f"Clicked '{gt.label or desc}' at {act.point} "
+                f"via {gt.origin} (conf={gt.confidence:.2f}) — {verdict}{warn}"
+            )
+    except ActionCancelled as e:
+        return f"Action cancelled ({e.reason}) — yielded control."
 
 def computer_control(
     parameters: dict,
@@ -570,24 +764,54 @@ def computer_control(
     try:
 
         if action == "type":
+            desc = (params.get("description") or "").strip()
+            if desc:
+                return _smart_type(params.get("text", ""), clear_first=False, description=desc)
             return _type(params.get("text", ""))
 
         if action == "smart_type":
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
+                description=(params.get("description") or "").strip(),
             )
 
         if action in ("click", "left_click"):
+            desc = (params.get("description") or "").strip()
+            if desc:
+                return _live_grounded_click(desc, button="left", clicks=1)
             return _click(params.get("x"), params.get("y"), "left", 1)
 
         if action == "double_click":
+            desc = (params.get("description") or "").strip()
+            if desc:
+                return _live_grounded_click(desc, button="left", clicks=2)
             return _click(params.get("x"), params.get("y"), "left", 2)
 
         if action == "right_click":
+            desc = (params.get("description") or "").strip()
+            if desc:
+                return _live_grounded_click(desc, button="right", clicks=1)
             return _click(params.get("x"), params.get("y"), "right", 1)
 
-        if action == "move":
+        if action in ("move", "hover"):
+            desc = (params.get("description") or "").strip()
+            if desc:
+                from core import screenact
+                from core.input_arbiter import ActionCancelled, arbiter
+                from core.live_screen import live_screen
+                try:
+                    with arbiter.action("hover") as token:
+                        gt = live_screen.locate_element(desc, token=token)
+                        if gt is None:
+                            return f"Element not found on live screen: '{desc}'"
+                        act = screenact.hover(
+                            gt.element if gt.element is not None
+                            else screenact.Point(gt.point[0], gt.point[1], origin=gt.origin, label=gt.label)
+                        )
+                        return f"Mouse → {act.point} ({gt.label})" if act.ok else f"Move blocked: {act.error}"
+                except ActionCancelled as e:
+                    return f"Move aborted: {e.reason}"
             return _move(int(params.get("x", 0)), int(params.get("y", 0)))
 
         if action == "drag":
@@ -608,6 +832,7 @@ def computer_control(
             return _scroll(
                 direction=params.get("direction", "down"),
                 amount=int(params.get("amount", 3)),
+                description=(params.get("description") or "").strip(),
             )
 
         if action == "copy":
@@ -620,23 +845,41 @@ def computer_control(
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
+            desc = params.get("description", "")
+            from core.live_screen import live_screen
+            gt = live_screen.locate_element(desc, allow_vision=True, allow_ocr_refine=True)
+            if gt is not None:
+                return f"{gt.point[0]},{gt.point[1]} ({gt.origin}, conf={gt.confidence:.2f}, {gt.label})"
+            return "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
-            coords = _screen_find(desc)
-            if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            return _live_grounded_click(
+                params.get("description", ""),
+                button=str(params.get("button") or "left").lower(),
+                clicks=int(params.get("clicks") or 1),
+            )
+
+        if action == "screen_state":
+            from core.live_screen import live_screen
+            live_screen.ensure_started(wait_first_frame_s=0.4)
+            st = live_screen.stats()
+            view = live_screen.get_view(force_fresh=False, budget_s=0.5, allow_ocr=False)
+            return f"{live_screen.context_summary()} | stream={st} | ui={view.summary()}"
+
+        if action == "stop":
+            from core.input_arbiter import arbiter
+            did = arbiter.cancel("stopped by command")
+            return "Stopped active computer action." if did else "No active computer action was running."
 
         if action == "wait":
-            secs = float(params.get("seconds", 1.0))
-            secs = min(secs, 30.0)
-            time.sleep(secs)
-            return f"Waited {secs}s"
+            from core.input_arbiter import ActionCancelled, arbiter
+            secs = min(float(params.get("seconds", 1.0)), 30.0)
+            try:
+                with arbiter.action("wait") as token:
+                    arbiter.sleep(secs, token)
+                return f"Waited {secs}s"
+            except ActionCancelled as e:
+                return f"Wait stopped early ({e.reason})"
 
         if action == "clear_field":
             return _clear_field()
@@ -676,29 +919,31 @@ def computer_control(
 TOOL = {
     "name": "computer_control",
     "description": (
-        "Direct computer control: type, click, hotkeys, scroll, move mouse, "
-        "screenshots, find elements on screen, and CLOSE an application. "
+        "Direct live-grounded computer control: click, double_click, right_click, "
+        "hover/move, drag, type, smart_type, hotkeys, scroll, screenshots, screen_state, "
+        "stop, and CLOSE an application. "
+        "PREFER passing 'description' (e.g. action='screen_click' or 'click', "
+        "description='Save button in the top right toolbar') instead of guessing raw x,y "
+        "pixels — EVARIS uses live screen streaming + accessibility trees + visual "
+        "grounding to locate the exact element, checks freshness before clicking, and "
+        "verifies the result on the live feed. "
+        "If a tool returns 'aborted'/'yielded' (because the user moved the mouse, pressed "
+        "a key, or hit Stop), stop immediately and report that control returned to the user. "
         "Use action='close_app' with 'app_name' whenever the user asks to "
-        "close, quit or exit a program - 'close Spotify', 'quit Chrome'. "
-        "Always name the application in 'app_name'; there is no action that "
-        "closes 'whatever is in front', because that is usually the assistant. "
-        "To OPEN an application use the open_app tool instead. "
-        "Read the status the tool returns: 'done' means it was confirmed, "
-        "'unverified' means it was requested and could NOT be confirmed - say "
-        "so rather than claiming success - and 'ask' means nothing was done "
-        "and the question must go to the user first."
+        "close, quit or exit a program. To OPEN an application use open_app. "
+        "ONLY act when explicitly instructed by the user."
     ),
     # Used in place of `description` only when a small model is on a tool
     # budget - Gemini still gets the full text. See providers/schema.py.
     "brief": (
-        "Controls the computer: type, click, hotkeys, scroll, screenshots, and close_app to close a named application (put its name in 'app_name'). Use open_app to open one."
+        "Live-grounded computer control: pass description for click/screen_click/smart_type/hover, or x/y, hotkey, press, scroll, stop, screen_state, close_app (app_name)."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | hover | drag | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | screen_state | stop | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",

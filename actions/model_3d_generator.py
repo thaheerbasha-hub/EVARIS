@@ -13,9 +13,12 @@ interactive rotatable 3D preview inside EVARIS's HUD viewport via
 """
 from __future__ import annotations
 
+import gc
+import importlib.util
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -24,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from core import outcome
+from core.input_arbiter import arbiter
 from memory.config_manager import get_base_dir
 
 TRIPOSR_MODEL_ID = "stabilityai/TripoSR"
@@ -120,8 +124,27 @@ def _load_triposr():
     return _TSR_MODEL
 
 
-def _run_triposr(img_path: Path, resolution: int = 256):
-    """Convert `img_path` into an upright vertex-colored `trimesh.Trimesh`."""
+def unload_triposr_models() -> None:
+    """Drop cached in-process TripoSR & rembg models and clear CUDA cache."""
+    global _TSR_MODEL, _REMBG_SESSION
+    with _TSR_LOCK:
+        m = _TSR_MODEL
+        _TSR_MODEL = None
+        _REMBG_SESSION = None
+    if m is not None:
+        del m
+    gc.collect()
+    try:
+        if "torch" in sys.modules:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _run_triposr_inproc(img_path: Path, resolution: int = 256):
+    """Convert `img_path` into an upright vertex-colored `trimesh.Trimesh` in-process."""
     import torch
     from tsr.utils import to_gradio_3d_orientation
 
@@ -149,6 +172,43 @@ def _run_triposr(img_path: Path, resolution: int = 256):
                     torch.cuda.empty_cache()
                 except Exception:
                     pass
+
+
+def _run_triposr(img_path: Path, resolution: int = 256):
+    """Convert `img_path` into an upright vertex-colored `trimesh.Trimesh`."""
+    from actions._local_worker import is_in_worker, run_worker_task
+
+    if is_in_worker():
+        return _run_triposr_inproc(img_path, resolution=resolution)
+
+    import trimesh
+
+    fd, tmp_ply = tempfile.mkstemp(prefix="evaris_tsr_", suffix=".ply")
+    os.close(fd)
+    out_mesh = Path(tmp_ply)
+    start_epoch = arbiter.epoch
+    try:
+        res = run_worker_task(
+            {
+                "kind": "triposr",
+                "image_path": str(img_path),
+                "resolution": int(resolution),
+                "out_mesh_path": str(out_mesh),
+            },
+            timeout_s=360.0,
+            cancel_check=lambda: arbiter.epoch != start_epoch,
+        )
+        if not res.get("ok") or not out_mesh.is_file():
+            raise RuntimeError(str(res.get("error") or "TripoSR worker failed"))
+        mesh = trimesh.load(str(out_mesh), process=False)
+        if isinstance(mesh, trimesh.Scene):
+            mesh = mesh.dump(concatenate=True)
+        return mesh
+    finally:
+        try:
+            out_mesh.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _parse_kv_path(tool_result: str) -> Optional[Path]:
@@ -242,9 +302,7 @@ def generate_3d_model(
         )
 
     for pkg in ("trimesh", "skimage", "rembg", "einops", "omegaconf", "torch"):
-        try:
-            __import__(pkg)
-        except ImportError:
+        if importlib.util.find_spec(pkg) is None:
             return outcome.failed(
                 "generate_3d_model",
                 f"missing required 3D package '{pkg}' — install trimesh scikit-image rembg einops omegaconf",

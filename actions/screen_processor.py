@@ -90,16 +90,43 @@ def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]
 
 
 def _capture_screen() -> tuple[bytes, str]:
+    """Return a crisp JPEG frame directly from the live screen stream (zero PNG
+    encode/decode overhead), falling back to a direct BGRA->JPEG grab if the
+    live daemon hasn't been started yet."""
+    try:
+        from core.live_screen import live_screen
+        jpeg, mime, _fr = live_screen.get_latest_jpeg(high_res=True, max_wait_s=0.45)
+        if jpeg:
+            return jpeg, mime
+    except Exception:
+        pass
 
     if not _MSS:
         raise RuntimeError("mss is not installed. Run: pip install mss")
 
-    with mss.mss() as sct:
+    factory = getattr(mss, "MSS", None) or mss.mss
+    with factory() as sct:
         monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
         target   = monitors[1] if len(monitors) > 1 else monitors[0]
         shot     = sct.grab(target)
-        png      = mss.tools.to_png(shot.rgb, shot.size)
-
+        bgra = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+        bgr = bgra[:, :, :3]
+        if _CV2:
+            h, w = bgr.shape[:2]
+            scale = min(1.0, _IMG_MAX_W / float(max(1, w)), _IMG_MAX_H / float(max(1, h)))
+            tw, th = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            src = bgr if (tw == w and th == h) else cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", src, [cv2.IMWRITE_JPEG_QUALITY, _JPEG_Q])
+            if ok:
+                return buf.tobytes(), "image/jpeg"
+        if _PIL:
+            rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+            img = PIL.Image.fromarray(rgb)
+            img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
+            return buf.getvalue(), "image/jpeg"
+        png = mss.tools.to_png(shot.rgb, shot.size)
     return _compress(png, "PNG")
 
 

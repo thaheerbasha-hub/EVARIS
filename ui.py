@@ -99,8 +99,21 @@ def _apply_ui_scale() -> None:
 class EvarisUI:
     def __init__(self, face_path: str, size=None):
         _apply_ui_scale()
+        try:
+            from core.branding import evaris_qicon, set_windows_app_id
+            set_windows_app_id()
+        except Exception:
+            evaris_qicon = None
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setStyle("Fusion")
+        if evaris_qicon is not None:
+            try:
+                ico = evaris_qicon()
+                if not ico.isNull():
+                    self._app.setWindowIcon(ico)
+            except Exception:
+                pass
+        _gui_theme.apply_app_palette(self._app)
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
         self._win.show()
@@ -157,6 +170,14 @@ class EvarisUI:
     @on_audio_device_change.setter
     def on_audio_device_change(self, cb):
         self._win.on_audio_device_change = cb
+
+    @property
+    def on_live_screen_toggle(self):
+        return self._win.on_live_screen_toggle
+
+    @on_live_screen_toggle.setter
+    def on_live_screen_toggle(self, cb):
+        self._win.on_live_screen_toggle = cb
 
     def show_confirm(self, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action

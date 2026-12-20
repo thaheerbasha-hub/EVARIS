@@ -143,9 +143,9 @@ class ProvidersOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ProvidersOverlay {{
-                background: rgba(0, 6, 10, 249);
+                background: {C.OVERLAY_BG};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 8px;
+                border-radius: 16px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -163,9 +163,9 @@ class ProvidersOverlay(_HudOverlay):
         self._tabs = QTabWidget()
         self._tabs.setStyleSheet(f"""
             QTabWidget::pane {{
-                border: 1px solid {C.BORDER_B};
-                background: rgba(0, 6, 10, 200);
-                border-radius: 5px;
+                border: 1px solid {C.BORDER};
+                background: {C.PANEL2};
+                border-radius: 12px;
             }}
             QTabBar::tab {{
                 background: transparent;
@@ -174,14 +174,15 @@ class ProvidersOverlay(_HudOverlay):
                 font: 8pt;
                 border: 1px solid transparent;
                 border-bottom: none;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
+                border-top-left-radius: 10px;
+                border-top-right-radius: 10px;
             }}
             QTabBar::tab:selected {{
                 background: {C.PRI_GHO};
                 color: {C.PRI};
-                border: 1px solid {C.PRI_DIM};
+                border: 1px solid {C.PRI_BD};
                 border-bottom: 1px solid {C.PRI_GHO};
+                font-weight: 600;
             }}
             QTabBar::tab:hover:!selected {{
                 color: {C.TEXT};
@@ -208,9 +209,9 @@ class ProvidersOverlay(_HudOverlay):
         apply_btn.setFont(hud_font(9, QFont.Weight.Bold))
         apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         apply_btn.setStyleSheet(f"""
-            QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 4px; }}
-            QPushButton:hover {{ background: {C.BORDER}; border-color: {C.PRI}; }}
+            QPushButton {{ background: {C.PRI}; color: #ffffff;
+                border: 1px solid {C.PRI}; border-radius: 12px; }}
+            QPushButton:hover {{ background: {C.PRI_DIM}; border-color: {C.PRI_DIM}; }}
         """)
         apply_btn.clicked.connect(self._apply)
         row.addWidget(apply_btn, 2)
@@ -220,8 +221,8 @@ class ProvidersOverlay(_HudOverlay):
         close.setFont(hud_font(9))
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 4px; }}
+            QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 12px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         close.clicked.connect(self.hide)
@@ -282,8 +283,8 @@ class ProvidersOverlay(_HudOverlay):
         )
         info.setWordWrap(True)
         info.setFont(hud_font(7))
-        info.setStyleSheet(f"color: {C.ACC2}; background: {C.PRI_GHO}; "
-                           f"border: 1px solid {C.PRI_DIM}; border-radius: 4px; padding: 8px;")
+        info.setStyleSheet(f"color: {C.WARN_FG}; background: {C.WARN_BG}; "
+                           f"border: 1px solid {C.WARN_BD}; border-radius: 10px; padding: 8px;")
         lay.addWidget(info)
 
         lay.addStretch(1)
@@ -303,10 +304,10 @@ class ProvidersOverlay(_HudOverlay):
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setStyleSheet(
             "QScrollArea { background: transparent; }"
-            f"QScrollBar:vertical {{ background: {C.DARK}; width: 9px; "
-            f"margin: 0; border-radius: 4px; }}"
-            f"QScrollBar::handle:vertical {{ background: {C.BORDER_B}; "
-            f"border-radius: 4px; min-height: 30px; }}"
+            f"QScrollBar:vertical {{ background: transparent; width: 6px; "
+            f"margin: 2px 0; border-radius: 3px; }}"
+            f"QScrollBar::handle:vertical {{ background: {C.SCROLL_HANDLE}; "
+            f"border-radius: 3px; min-height: 30px; }}"
             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
             "QScrollBar::add-page, QScrollBar::sub-page { background: none; }")
         self._scroll.setMinimumHeight(230)
@@ -348,10 +349,10 @@ class ProvidersOverlay(_HudOverlay):
             card.setStyleSheet(f"""
                 QPushButton {{
                     text-align: left; padding: 10px 12px;
-                    background: {C.PRI_GHO if on else 'transparent'};
+                    background: {C.PRI_GHO if on else C.PANEL};
                     color: {C.TEXT if on else C.TEXT_DIM};
-                    border: 1px solid {C.PRI_DIM if on else C.BORDER};
-                    border-radius: 5px;
+                    border: 1.5px solid {C.PRI if on else C.BORDER};
+                    border-radius: 12px;
                 }}
                 QPushButton:hover {{ border-color: {C.BORDER_B}; }}
             """)
@@ -472,7 +473,7 @@ class ProvidersOverlay(_HudOverlay):
         decisions and eleven controls."""
         w = QWidget()
         w.setStyleSheet(f"background: {C.PANEL}; border: 1px solid {C.BORDER}; "
-                        f"border-radius: 5px;")
+                        f"border-radius: 12px;")
         lay = QVBoxLayout(w)
         lay.setContentsMargins(12, 10, 12, 11)
         lay.setSpacing(5)
@@ -496,11 +497,11 @@ class ProvidersOverlay(_HudOverlay):
         box.setFixedHeight(29)
         box.setStyleSheet(
             f"QComboBox {{ background: {C.DARK}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 9px; }}"
+            f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 3px 10px; }}"
             f"QComboBox:hover {{ border-color: {C.BORDER_B}; }}"
             f"QComboBox::drop-down {{ border: none; width: 18px; }}"
-            f"QComboBox QAbstractItemView {{ background: {C.DARK}; color: {C.TEXT}; "
-            f"selection-background-color: {C.PRI_GHO}; "
+            f"QComboBox QAbstractItemView {{ background: {C.PANEL}; color: {C.TEXT}; "
+            f"selection-background-color: {C.PRI_GHO}; selection-color: {C.PRI}; "
             f"border: 1px solid {C.BORDER_B}; padding: 2px; }}")
         return box
 
@@ -510,8 +511,8 @@ class ProvidersOverlay(_HudOverlay):
         w.setFixedHeight(27)
         w.setStyleSheet(
             f"QLineEdit {{ background: {C.DARK}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 9px; }}"
-            f"QLineEdit:focus {{ border-color: {C.PRI_DIM}; }}")
+            f"border: 1px solid {C.BORDER}; border-radius: 10px; padding: 2px 10px; }}"
+            f"QLineEdit:focus {{ border-color: {C.PRI}; background: {C.PANEL}; }}")
         return w
 
     def _btn(self, text: str, slot, colour: str = None) -> QPushButton:
@@ -521,8 +522,8 @@ class ProvidersOverlay(_HudOverlay):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         col = colour or C.TEXT_MED
         b.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {col};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 12px; }}
+            QPushButton {{ background: {C.DARK}; color: {col};
+                border: 1px solid {C.BORDER}; border-radius: 10px; padding: 0 12px; }}
             QPushButton:hover {{ border-color: {C.BORDER_B}; color: {C.TEXT}; }}
         """)
         b.clicked.connect(slot)
@@ -1250,5 +1251,142 @@ class ProvidersOverlay(_HudOverlay):
         used = {sid: get_provider_config(sid) for sid in pipe.values() if sid} \
             if mode == "pipeline" else {}
         return json.dumps([mode, pipe, used], sort_keys=True, default=str)
+
+
+class ModesPanel(_HudOverlay):
+    """User manually chooses Online (Gemini) or Offline (local pipeline).
+
+    Two mutually exclusive cards: ONLINE and OFFLINE. Selecting one unchecks
+    the other. The session is rebuilt on the chosen engine with conversation
+    kept across the rebuild."""
+
+    # Signal emitted when the user changes mode
+    mode_changed = pyqtSignal(str)
+
+    _OW = 760
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from memory.config_manager import get_provider_mode
+        self._mode = get_provider_mode()
+        self._mode_card_online = None
+        self._mode_card_offline = None
+
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            ModesPanel {{
+                background: {C.OVERLAY_BG};
+                border: 1px solid {C.BORDER_B};
+                border-radius: 16px;
+            }}
+        """)
+        self.setFixedWidth(self._OW)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(10)
+
+        title = QLabel("⚙  MODES")
+        title.setFont(hud_font(13, QFont.Weight.Bold))
+        title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        outer.addWidget(title)
+
+        self._body = QWidget()
+        self._body.setStyleSheet("background: transparent;")
+        outer.addWidget(self._body)
+
+        close = QPushButton("CLOSE")
+        close.setFixedHeight(34)
+        close.setFont(hud_font(9))
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setStyleSheet(f"""
+            QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 12px; }}
+            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        """)
+        close.clicked.connect(self.hide)
+        outer.addWidget(close)
+
+        self._build_modes_body()
+
+    def _mode_card(self, title: str, body: str, value: str) -> QPushButton:
+        b = QPushButton()
+        b.setCheckable(True)
+        b.setMinimumHeight(84)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setText(f"{title}\n\n{body}")
+        b.setFont(hud_font(7))
+        b.clicked.connect(lambda _=0, v=value: self._set_mode(v))
+        b.setProperty("modeValue", value)
+        return b
+
+    def _build_modes_body(self) -> None:
+        """Build the two-mode card layout: ONLINE / OFFLINE."""
+        self._body_lay = QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(0, 2, 8, 2)
+        self._body_lay.setSpacing(10)
+
+        # ONLINE card — Gemini Live
+        self._mode_card_online = self._mode_card(
+            "ONLINE — GEMINI LIVE",
+            "Normal mode. Assistant runs on Gemini Live API (cloud).",
+            "gemini")
+        self._body_lay.addWidget(self._mode_card_online)
+
+        # OFFLINE card — local pipeline
+        self._mode_card_offline = self._mode_card(
+            "OFFLINE — MY OWN SETUP",
+            "Local model on this machine. STT → LLM → TTS pipeline.",
+            "pipeline")
+        self._body_lay.addWidget(self._mode_card_offline)
+
+        # Footer note
+        self._footer = QLabel("")
+        self._footer.setWordWrap(True)
+        self._footer.setFont(hud_font(7))
+        self._footer.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._body_lay.addWidget(self._footer)
+
+        # Initial card state
+        self._refresh_mode_cards()
+
+    def _refresh_mode_cards(self) -> None:
+        """Highlight the currently-selected mode card."""
+        for card in (self._mode_card_online, self._mode_card_offline):
+            on = card.property("modeValue") == self._mode
+            card.setChecked(on)
+            card.setStyleSheet(f"""
+                QPushButton {{
+                    text-align: left; padding: 10px 12px;
+                    background: {C.PRI_GHO if on else C.PANEL};
+                    color: {C.TEXT if on else C.TEXT_DIM};
+                    border: 1.5px solid {C.PRI if on else C.BORDER};
+                    border-radius: 12px;
+                }}
+                QPushButton:hover {{ border-color: {C.BORDER_B}; }}
+            """)
+
+    def _set_mode(self, value: str) -> None:
+        if value == self._mode:
+            self._refresh_mode_cards()
+            return
+        self._mode = value
+        self._refresh_mode_cards()
+        self.mode_changed.emit(value)
+        QTimer.singleShot(0, self._rebuild_body)  # rebuild session
+
+    # ── Footer text ──────────────────────────────────────────────────────────
+
+    def _rebuild_body(self) -> None:
+        """Called when the user changes mode: save the choice. The session
+        rebuild is driven by mode_changed via _on_modes_applied."""
+        from memory.config_manager import save_provider_mode
+        save_provider_mode(self._mode)
+
+# ── pieces ─────────────────────────────────────────────────────────────────────
+def _box(self, title_widgets: list) -> tuple[QWidget, QVBoxLayout]:
+    """A bordered section. Grouping is the difference between three
+    decisions and eleven controls."""
+    w = QWidget()
 
 

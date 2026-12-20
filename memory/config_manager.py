@@ -351,6 +351,15 @@ def save_media_resolution(value: str) -> None:
     _save_flag("media_resolution", v if v in MEDIA_RESOLUTIONS else "medium")
 
 
+def get_live_screen_enabled() -> bool:
+    """Whether continuous adaptive desktop perception streams to Gemini Live."""
+    return bool(load_api_keys().get("live_screen_enabled", True))
+
+
+def save_live_screen_enabled(enabled: bool) -> None:
+    _save_flag("live_screen_enabled", bool(enabled))
+
+
 @_locked
 def _save_flag(key: str, value) -> None:
     """Read-modify-write one key without disturbing the rest of the config."""

@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
   <title>EVARIS</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="icon" type="image/png" sizes="512x512" href="/assets/evaris_icon.png">
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
@@ -31,6 +33,12 @@
       border: 1px solid var(--border);
       border-radius: 22px;
       text-align: center;
+    }
+    .brand-img {
+      width: 62px;
+      height: 62px;
+      margin: 0 auto 10px;
+      display: block;
     }
     .logo {
       font-size: 28px;
@@ -134,6 +142,7 @@
 </head>
 <body>
   <div class="card" id="card">
+    <img class="brand-img" src="/assets/evaris_icon.png" alt="EVARIS logo">
     <div class="logo"><em>E</em>VARIS</div>
     <div class="sub">Remote Access</div>
     <p id="reconnecting">Reconnecting…</p>

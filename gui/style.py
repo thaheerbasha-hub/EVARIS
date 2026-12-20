@@ -21,13 +21,14 @@ from PyQt6.QtGui import QColor, QFont, QPolygonF
 
 from gui.theme import C
 
-DISPLAY_FAMILIES = ["Bahnschrift", "Segoe UI", "SF Pro Display", "Helvetica Neue",
-                    "Noto Sans", "DejaVu Sans"]
-MONO_FAMILIES = ["Cascadia Mono", "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono",
-                 "Courier New"]
-DISPLAY_CSS = ("'Bahnschrift', 'Segoe UI', 'SF Pro Display', 'Helvetica Neue', "
-               "'Noto Sans', 'DejaVu Sans', sans-serif")
-MONO_CSS = "'Cascadia Mono', 'Consolas', 'SF Mono', 'Menlo', 'DejaVu Sans Mono', monospace"
+DISPLAY_FAMILIES = ["Inter", "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI",
+                    "SF Pro Display", "Helvetica Neue", "Noto Sans", "DejaVu Sans"]
+MONO_FAMILIES = ["Inter", "Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI",
+                 "Consolas", "SF Mono", "DejaVu Sans Mono", "monospace"]
+DISPLAY_CSS = ("'Inter', 'Plus Jakarta Sans', 'Segoe UI Variable Text', 'Segoe UI', "
+               "'SF Pro Display', 'Helvetica Neue', 'Noto Sans', 'DejaVu Sans', sans-serif")
+MONO_CSS = ("'Inter', 'Plus Jakarta Sans', 'Segoe UI Variable Text', 'Segoe UI', "
+            "'Consolas', 'SF Mono', 'DejaVu Sans Mono', monospace")
 
 
 def _apply_weight(f: QFont, weight) -> None:
@@ -110,39 +111,38 @@ def btn_css(kind: str = "dim", align: str = "left") -> str:
 
     kind: "primary" (the main action), "dim" (ordinary), "on" / "off" (a switch),
     "choice" (one of two equal options — neither reads as disabled)."""
-    pad = "padding: 0 10px;" if align == "left" else "padding: 0 6px;"
-    base = f"text-align: {align}; {pad} border-radius: 0px;"
+    pad = "padding: 0 12px;" if align == "left" else "padding: 0 8px;"
+    base = f"text-align: {align}; {pad} border-radius: 10px;"
     if kind == "primary":
         return f"""
-            QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-left: 3px solid {C.PRI}; {base} }}
-            QPushButton:hover {{ border-color: {C.PRI}; color: {C.WHITE}; }}
-            QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+            QPushButton {{ background: {C.PRI}; color: #ffffff;
+                border: 1px solid {C.PRI}; {base} font-weight: 600; }}
+            QPushButton:hover {{ background: {C.PRI_DIM}; border-color: {C.PRI_DIM}; color: #ffffff; }}
+            QPushButton:disabled {{ background: {C.BAR_BG}; color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
     if kind == "on":
         return f"""
-            QPushButton {{ background: {C.PANEL2}; color: {C.GREEN};
-                border: 1px solid {C.GREEN_D}; border-left: 3px solid {C.GREEN}; {base} }}
-            QPushButton:hover {{ border-color: {C.GREEN}; }}
-            QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+            QPushButton {{ background: {C.OK_BG}; color: {C.OK_FG};
+                border: 1px solid {C.OK_BD}; {base} font-weight: 600; }}
+            QPushButton:hover {{ background: {C.OK_HOV}; border-color: {C.GREEN_D}; }}
+            QPushButton:disabled {{ background: {C.BAR_BG}; color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
     if kind == "choice":
         return f"""
-            QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER_A}; border-left: 3px solid {C.PRI_DIM}; {base} }}
-            QPushButton:hover {{ color: {C.WHITE}; border-color: {C.BORDER_B}; }}"""
+            QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                border: 1px solid {C.PRI_BD}; {base} font-weight: 600; }}
+            QPushButton:hover {{ background: {C.PRI_HOV}; color: {C.PRI_DIM}; border-color: {C.PRI}; }}"""
     # "dim" and "off"
     return f"""
-        QPushButton {{ background: {C.PANEL}; color: {C.TEXT_MED if kind == 'dim' else C.TEXT_DIM};
-            border: 1px solid {C.BORDER}; border-left: 3px solid {C.BORDER_A}; {base} }}
-        QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B};
-            border-left: 3px solid {C.PRI_DIM}; }}
-        QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"""
+        QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED if kind == 'dim' else C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; {base} }}
+        QPushButton:hover {{ background: {C.BAR_BG}; color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; background: {C.BG}; }}"""
 
 
 def scroll_css() -> str:
     return f"""
-        QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 2px 0; }}
-        QScrollBar::handle:vertical {{ background: {C.BORDER_B}; min-height: 20px; }}
-        QScrollBar::handle:vertical:hover {{ background: {C.PRI_DIM}; }}
+        QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 4px 0; }}
+        QScrollBar::handle:vertical {{ background: {C.SCROLL_HANDLE}; border-radius: 3px; min-height: 24px; }}
+        QScrollBar::handle:vertical:hover {{ background: {C.SCROLL_HOVER}; }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QScrollBar:horizontal {{ height: 0; }}"""

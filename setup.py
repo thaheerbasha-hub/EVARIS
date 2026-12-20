@@ -56,7 +56,7 @@ def _check_python() -> None:
 
 
 def _check_assets() -> None:
-    """The avatar's face is a shipped file; a truncated clone should say so."""
+    """Verify bundled avatar geometry and official EVARIS branding icons."""
     face = HERE / "core" / "face_model.obj"
     if not face.exists() or face.stat().st_size < 4096:
         print(
@@ -64,6 +64,13 @@ def _check_assets() -> None:
             "fall back to the plain glowing core.\n"
             "    Re-clone the repository, or fetch that one file again."
         )
+    ico = HERE / "config" / "evaris.ico"
+    if not ico.exists():
+        try:
+            from core.branding import ensure_evaris_ico
+            ensure_evaris_ico(ico)
+        except Exception:
+            pass
 
 
 def main() -> None:

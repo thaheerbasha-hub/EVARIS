@@ -68,11 +68,245 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
+from core.input_arbiter import EVARIS_INPUT_MAGIC, ActionCancelled, arbiter
 from core.lazyimport import LazyModule, installed
 from core.screenview import Element
 
 _HAS_PYAUTOGUI = installed("pyautogui")
 _HAS_PYPERCLIP = installed("pyperclip")
+_IS_WIN = _platform.system() == "Windows"
+
+# Track any button or modifier EVARIS is holding so cancel/Stop releases it immediately.
+_held_lock = threading.Lock()
+_held_buttons: set[str] = set()
+_held_vks: set[int] = set()
+
+
+# ---------------------------------------------------------------------------
+# Native Win32 SendInput backend (tagged with EVARIS_INPUT_MAGIC so the
+# physical-input hook can tell EVARIS apart from the user with zero ambiguity)
+# ---------------------------------------------------------------------------
+if _IS_WIN:
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    _ULONG_PTR = _ct.c_size_t
+    _INPUT_MOUSE = 0
+    _INPUT_KEYBOARD = 1
+
+    _MOUSEEVENTF_MOVE = 0x0001
+    _MOUSEEVENTF_LEFTDOWN = 0x0002
+    _MOUSEEVENTF_LEFTUP = 0x0004
+    _MOUSEEVENTF_RIGHTDOWN = 0x0008
+    _MOUSEEVENTF_RIGHTUP = 0x0010
+    _MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    _MOUSEEVENTF_MIDDLEUP = 0x0040
+    _MOUSEEVENTF_WHEEL = 0x0800
+    _MOUSEEVENTF_HWHEEL = 0x1000
+    _MOUSEEVENTF_VIRTUALDESK = 0x4000
+    _MOUSEEVENTF_ABSOLUTE = 0x8000
+
+    _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
+
+    _SM_XVIRTUALSCREEN = 76
+    _SM_YVIRTUALSCREEN = 77
+    _SM_CXVIRTUALSCREEN = 78
+    _SM_CYVIRTUALSCREEN = 79
+
+    class _WKEYBDINPUT(_ct.Structure):
+        _fields_ = [
+            ("wVk", _wt.WORD), ("wScan", _wt.WORD),
+            ("dwFlags", _wt.DWORD), ("time", _wt.DWORD),
+            ("dwExtraInfo", _ULONG_PTR),
+        ]
+
+    class _WMOUSEINPUT(_ct.Structure):
+        _fields_ = [
+            ("dx", _wt.LONG), ("dy", _wt.LONG),
+            ("mouseData", _wt.DWORD), ("dwFlags", _wt.DWORD),
+            ("time", _wt.DWORD), ("dwExtraInfo", _ULONG_PTR),
+        ]
+
+    class _WUNION(_ct.Union):
+        _fields_ = [("ki", _WKEYBDINPUT), ("mi", _WMOUSEINPUT)]
+
+    class _WINPUT(_ct.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", _wt.DWORD), ("u", _WUNION)]
+
+    class _WPT(_ct.Structure):
+        _fields_ = [("x", _wt.LONG), ("y", _wt.LONG)]
+
+    _win_u32 = _ct.WinDLL("user32", use_last_error=True)
+    _win_u32.SendInput.argtypes = [_wt.UINT, _ct.POINTER(_WINPUT), _ct.c_int]
+    _win_u32.SendInput.restype = _wt.UINT
+    _win_u32.GetCursorPos.argtypes = [_ct.POINTER(_WPT)]
+    _win_u32.GetCursorPos.restype = _wt.BOOL
+    _win_u32.GetSystemMetrics.argtypes = [_ct.c_int]
+    _win_u32.GetSystemMetrics.restype = _ct.c_int
+
+    _BTN_FLAGS = {
+        "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+        "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+        "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+    }
+
+    _WIN_VK = {
+        "ctrl": 0x11, "lctrl": 0xA2, "rctrl": 0xA3,
+        "shift": 0x10, "lshift": 0xA0, "rshift": 0xA1,
+        "alt": 0x12, "lalt": 0xA4, "ralt": 0xA5,
+        "winleft": 0x5B, "winright": 0x5C, "win": 0x5B,
+        "enter": 0x0D, "tab": 0x09, "esc": 0x1B, "space": 0x20,
+        "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+        "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+        "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+        "capslock": 0x14, "numlock": 0x90, "scrolllock": 0x91,
+        "printscreen": 0x2C, "prtsc": 0x2C, "pause": 0x13,
+        "apps": 0x5D, "menu": 0x5D,
+        "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+        "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77,
+        "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+        "volumemute": 0xAD, "volumedown": 0xAE, "volumeup": 0xAF,
+        "nexttrack": 0xB0, "prevtrack": 0xB1, "stop": 0xB2, "playpause": 0xB3,
+        ";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF,
+        "`": 0xC0, "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE,
+    }
+    _EXTENDED_VKS = frozenset({
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+        0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5,
+    })
+
+    def _to_abs_virtual(x: int, y: int) -> tuple[int, int]:
+        vx = _win_u32.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+        vy = _win_u32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+        vw = max(1, _win_u32.GetSystemMetrics(_SM_CXVIRTUALSCREEN) - 1)
+        vh = max(1, _win_u32.GetSystemMetrics(_SM_CYVIRTUALSCREEN) - 1)
+        ax = int(round(((x - vx) * 65535.0) / float(vw)))
+        ay = int(round(((y - vy) * 65535.0) / float(vh)))
+        return max(0, min(65535, ax)), max(0, min(65535, ay))
+
+    def _win_send(inputs: list[_WINPUT]) -> bool:
+        if not inputs:
+            return True
+        arr = (_WINPUT * len(inputs))(*inputs)
+        sent = _win_u32.SendInput(len(inputs), arr, _ct.sizeof(_WINPUT))
+        return sent == len(inputs)
+
+    def _win_cursor_pos() -> tuple[int, int]:
+        pt = _WPT()
+        if _win_u32.GetCursorPos(_ct.byref(pt)):
+            return int(pt.x), int(pt.y)
+        return 0, 0
+
+    def _win_move_abs(x: int, y: int) -> bool:
+        ax, ay = _to_abs_virtual(int(x), int(y))
+        inp = _WINPUT(type=_INPUT_MOUSE)
+        inp.mi = _WMOUSEINPUT(
+            dx=ax, dy=ay, mouseData=0,
+            dwFlags=_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK,
+            time=0, dwExtraInfo=EVARIS_INPUT_MAGIC,
+        )
+        ok = _win_send([inp])
+        if ok:
+            arbiter.note_injected_cursor(int(x), int(y))
+        return ok
+
+    def _win_btn(button: str, down: bool) -> bool:
+        pair = _BTN_FLAGS.get(button.lower(), _BTN_FLAGS["left"])
+        flag = pair[0] if down else pair[1]
+        inp = _WINPUT(type=_INPUT_MOUSE)
+        inp.mi = _WMOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag,
+                              time=0, dwExtraInfo=EVARIS_INPUT_MAGIC)
+        ok = _win_send([inp])
+        with _held_lock:
+            if down:
+                _held_buttons.add(button.lower())
+            else:
+                _held_buttons.discard(button.lower())
+        return ok
+
+    def _win_wheel(amount: int, *, horizontal: bool = False) -> bool:
+        inp = _WINPUT(type=_INPUT_MOUSE)
+        inp.mi = _WMOUSEINPUT(
+            dx=0, dy=0, mouseData=int(amount) & 0xFFFFFFFF,
+            dwFlags=_MOUSEEVENTF_HWHEEL if horizontal else _MOUSEEVENTF_WHEEL,
+            time=0, dwExtraInfo=EVARIS_INPUT_MAGIC,
+        )
+        return _win_send([inp])
+
+    def _key_to_vk(part: str) -> Optional[int]:
+        p = str(part or "").strip().lower()
+        if p in _WIN_VK:
+            return _WIN_VK[p]
+        if len(p) == 1 and ("a" <= p <= "z" or "0" <= p <= "9"):
+            return ord(p.upper())
+        return None
+
+    def _win_vk(vk: int, *, down: bool) -> bool:
+        flags = 0 if down else _KEYEVENTF_KEYUP
+        if vk in _EXTENDED_VKS:
+            flags |= _KEYEVENTF_EXTENDEDKEY
+        inp = _WINPUT(type=_INPUT_KEYBOARD)
+        inp.ki = _WKEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0,
+                              dwExtraInfo=EVARIS_INPUT_MAGIC)
+        ok = _win_send([inp])
+        with _held_lock:
+            if down:
+                _held_vks.add(vk)
+            else:
+                _held_vks.discard(vk)
+        return ok
+
+    def _win_hotkey(parts: list[str]) -> bool:
+        vks = [_key_to_vk(p) for p in parts]
+        if not vks or any(v is None for v in vks):
+            return False
+        pressed: list[int] = []
+        try:
+            for vk in vks:
+                assert vk is not None
+                if not _win_vk(vk, down=True):
+                    return False
+                pressed.append(vk)
+                time.sleep(0.008)
+            time.sleep(0.012)
+        finally:
+            for vk in reversed(pressed):
+                _win_vk(vk, down=False)
+        return True
+
+
+def _release_all_held() -> None:
+    """Release any mouse button or modifier EVARIS might still be holding."""
+    if not _IS_WIN:
+        return
+    with _held_lock:
+        buttons = list(_held_buttons)
+        vks = list(_held_vks)
+        _held_buttons.clear()
+        _held_vks.clear()
+    for b in buttons:
+        try:
+            pair = _BTN_FLAGS.get(b, _BTN_FLAGS["left"])
+            inp = _WINPUT(type=_INPUT_MOUSE)
+            inp.mi = _WMOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=pair[1],
+                                  time=0, dwExtraInfo=EVARIS_INPUT_MAGIC)
+            _win_send([inp])
+        except Exception:
+            pass
+    for vk in reversed(vks):
+        try:
+            flags = _KEYEVENTF_KEYUP | (_KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0)
+            inp = _WINPUT(type=_INPUT_KEYBOARD)
+            inp.ki = _WKEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0,
+                                  dwExtraInfo=EVARIS_INPUT_MAGIC)
+            _win_send([inp])
+        except Exception:
+            pass
+
+
+arbiter.bind_release_callback(_release_all_held)
 
 
 def _configure_pyautogui(module: Any) -> None:
@@ -211,7 +445,7 @@ def _permitted() -> tuple[bool, str]:
 
 def available() -> tuple[bool, str]:
     """Is actuation possible here at all? ((True, "") when it is.)"""
-    if not _HAS_PYAUTOGUI:
+    if not _IS_WIN and not _HAS_PYAUTOGUI:
         return False, "pyautogui is not installed. Run: pip install pyautogui"
     return _permitted()
 
@@ -220,6 +454,15 @@ def available() -> tuple[bool, str]:
 # Aiming
 # ---------------------------------------------------------------------------
 def _screen_size() -> tuple[int, int]:
+    if _IS_WIN:
+        try:
+            from core import screenview
+            m = screenview.monitors()
+            prim = m[1] if len(m) > 1 else m[0]
+            if prim["width"] and prim["height"]:
+                return int(prim["width"]), int(prim["height"])
+        except Exception:
+            pass
     try:
         w, h = pyautogui.size()
         return int(w), int(h)
@@ -374,10 +617,39 @@ def _occluding_process(point: Point) -> str:
         return ""
 
 
-def _move_to(point: Point) -> None:
-    pyautogui.moveTo(point.x, point.y, duration=MOVE_S)
+def _move_to(point: Point, *, duration: Optional[float] = None, token=None) -> None:
+    """Smooth, interruptible ease-out cursor move; checks human takeover every ~8ms."""
+    arbiter.check(token)
+    dur = MOVE_S if duration is None else max(0.0, float(duration))
+    if _IS_WIN:
+        sx, sy = _win_cursor_pos()
+        tx, ty = int(point.x), int(point.y)
+        dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
+        if dist < 2.0 or dur <= 0.01:
+            _win_move_abs(tx, ty)
+            if HOVER_S:
+                arbiter.sleep(HOVER_S, token)
+            return
+        # Adaptive snappy duration: short hop ~70ms, cross-screen ~150ms
+        eff_dur = min(dur, max(0.06, 0.05 + dist / 14000.0)) if duration is None else dur
+        steps = max(4, min(28, int(eff_dur / 0.008)))
+        step_s = eff_dur / float(steps)
+        for i in range(1, steps + 1):
+            arbiter.check(token)
+            t = i / float(steps)
+            # Ease-out quadratic for natural deceleration onto the exact target
+            e = 1.0 - (1.0 - t) * (1.0 - t)
+            nx = int(round(sx + (tx - sx) * e))
+            ny = int(round(sy + (ty - sy) * e))
+            _win_move_abs(nx, ny)
+            arbiter.sleep(step_s, token)
+        if HOVER_S:
+            arbiter.sleep(HOVER_S, token)
+        return
+
+    pyautogui.moveTo(point.x, point.y, duration=dur)
     if HOVER_S:
-        time.sleep(HOVER_S)
+        arbiter.sleep(HOVER_S, token)
 
 
 # ---------------------------------------------------------------------------
@@ -407,22 +679,39 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
 
     warnings: list[str] = _aim_warnings(target)
     try:
-        _move_to(point)
+        with arbiter.action(action) as token:
+            arbiter.check(token)
+            _move_to(point, token=token)
+            arbiter.check(token)
 
-        if _lands_on_self(point.x, point.y):
-            return _fail(action, SELF_POINT, target=point.label,
-                         origin=point.origin, point=(point.x, point.y))
+            if _lands_on_self(point.x, point.y):
+                return _fail(action, SELF_POINT, target=point.label,
+                             origin=point.origin, point=(point.x, point.y))
 
-        if expect_process:
-            actual = _occluding_process(point)
-            if actual and _differs(actual, expect_process):
-                warnings.append(
-                    f"the window at that point belongs to {actual}, not "
-                    f"{expect_process}; something may be covering it")
+            if expect_process:
+                actual = _occluding_process(point)
+                if actual and _differs(actual, expect_process):
+                    warnings.append(
+                        f"the window at that point belongs to {actual}, not "
+                        f"{expect_process}; something may be covering it")
 
-        pyautogui.click(button=button, clicks=max(1, clicks),
-                        interval=0.06 if clicks > 1 else 0.0)
-        time.sleep(AFTER_CLICK_S)
+            n = max(1, int(clicks))
+            if _IS_WIN:
+                btn = button.lower()
+                for i in range(n):
+                    arbiter.check(token)
+                    _win_btn(btn, True)
+                    time.sleep(0.015)
+                    _win_btn(btn, False)
+                    if i + 1 < n:
+                        arbiter.sleep(0.055, token)
+            else:
+                pyautogui.click(button=button, clicks=n,
+                                interval=0.06 if n > 1 else 0.0)
+            arbiter.sleep(AFTER_CLICK_S, token)
+    except ActionCancelled as e:
+        return _fail(action, f"aborted: {e.reason}", target=point.label,
+                     origin=point.origin, point=(point.x, point.y))
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail(action, "aborted by the mouse-corner failsafe",
@@ -461,7 +750,11 @@ def hover(target: Target) -> Act:
         return refusal
     assert point is not None
     try:
-        _move_to(point)
+        with arbiter.action("hover") as token:
+            _move_to(point, token=token)
+    except ActionCancelled as e:
+        return _fail("hover", f"aborted: {e.reason}",
+                     target=point.label, origin=point.origin)
     except Exception as e:
         return _fail("hover", f"the cursor could not be moved: {e}",
                      target=point.label, origin=point.origin)
@@ -469,7 +762,7 @@ def hover(target: Target) -> Act:
                point=(point.x, point.y))
 
 
-def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
+def drag(start: Target, end: Target, *, duration: float = 0.35) -> Act:
     ok, why = available()
     if not ok:
         return _fail("drag", why)
@@ -487,18 +780,164 @@ def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
         # has started cannot be taken back halfway.
         if _lands_on_self(b.x, b.y):
             return _fail("drag", SELF_POINT, target=b.label, origin=b.origin)
-        pyautogui.moveTo(a.x, a.y, duration=MOVE_S)
         if _lands_on_self(a.x, a.y):
             return _fail("drag", SELF_POINT, target=a.label, origin=a.origin)
-        time.sleep(HOVER_S)
-        pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+
+        with arbiter.action("drag") as token:
+            _move_to(a, token=token)
+            arbiter.check(token)
+            if _IS_WIN:
+                _win_btn("left", True)
+                try:
+                    arbiter.sleep(0.03, token)
+                    _move_to(b, duration=max(0.1, duration), token=token)
+                finally:
+                    _win_btn("left", False)
+            else:
+                pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+    except ActionCancelled as e:
+        _release_all_held()
+        return _fail("drag", f"aborted: {e.reason}", target=a.label, origin=a.origin)
     except Exception as e:
+        _release_all_held()
         if type(e).__name__ == "FailSafeException":
             return _fail("drag", "aborted by the mouse-corner failsafe")
         return _fail("drag", f"the drag could not be delivered: {e}",
                      target=a.label, origin=a.origin)
     return Act(ok=True, action="drag", target=a.label, origin=a.origin,
                point=(b.x, b.y), detail=f"{a.x},{a.y} -> {b.x},{b.y}")
+
+
+def draw_strokes(
+    strokes: list[list[tuple[int, int]]],
+    *,
+    bounds: Optional[tuple[int, int, int, int]] = None,
+    speed: str = "balanced",
+    expect_hwnd: int = 0,
+) -> Act:
+    """Replay a list of polylines with sub-pixel-clamped, tagged Win32 SendInput.
+
+    Designed for precision drawing in apps like MS Paint:
+    * Every coordinate is clamped strictly inside `bounds` (cannot drift onto UI chrome).
+    * Arc-length resampling keeps curves smooth without Paint's WM_MOUSEMOVE dropping corners.
+    * Pen-down / pen-up settle delays prevent missed dots or phantom bridge lines.
+    * Checks physical mouse/keyboard takeover, Stop, and foreground-window focus
+      continuously; any interruption immediately lifts the left mouse button.
+    """
+    ok, why = available()
+    if not ok:
+        return _fail("draw_strokes", why)
+    if not strokes:
+        return _fail("draw_strokes", "no strokes to draw")
+
+    from core.stroke_engine import resample_stroke_px
+
+    sp = (speed or "balanced").strip().lower()
+    if sp == "fast":
+        step_px, pt_delay, down_settle, up_settle, jump_settle = 5.0, 0.0007, 0.005, 0.006, 0.005
+    elif sp == "precise":
+        step_px, pt_delay, down_settle, up_settle, jump_settle = 2.0, 0.0020, 0.009, 0.009, 0.008
+    else:
+        step_px, pt_delay, down_settle, up_settle, jump_settle = 3.0, 0.0012, 0.007, 0.008, 0.006
+
+    def _clamp(x: int, y: int) -> tuple[int, int]:
+        if bounds is None:
+            return int(x), int(y)
+        bl, bt, bw, bh = bounds
+        return (
+            max(bl, min(bl + max(1, bw - 1), int(x))),
+            max(bt, min(bt + max(1, bh - 1), int(y))),
+        )
+
+    def _fg_matches() -> bool:
+        if not (_IS_WIN and expect_hwnd):
+            return True
+        try:
+            return int(_win_u32.GetForegroundWindow() or 0) == int(expect_hwnd)
+        except Exception:
+            return True
+
+    drawn_strokes = 0
+    drawn_points = 0
+    t0 = time.monotonic()
+
+    try:
+        with arbiter.action("paint_draw") as token:
+            for stroke in strokes:
+                arbiter.check(token)
+                if not _fg_matches():
+                    _release_all_held()
+                    return Act(
+                        ok=False,
+                        action="draw_strokes",
+                        error=f"aborted: Paint lost focus after {drawn_strokes}/{len(strokes)} strokes",
+                        detail=f"{drawn_strokes} strokes, {drawn_points} pts",
+                    )
+
+                clamped = [_clamp(px, py) for px, py in stroke]
+                dense = resample_stroke_px(clamped, step_px=step_px)
+                if len(dense) < 2:
+                    continue
+
+                sx, sy = dense[0]
+                if _lands_on_self(sx, sy):
+                    return _fail("draw_strokes", SELF_POINT, point=(sx, sy))
+
+                # Travel pen-up cleanly to stroke start
+                if _IS_WIN:
+                    _win_move_abs(sx, sy)
+                else:
+                    pyautogui.moveTo(sx, sy, duration=0.0)
+                time.sleep(jump_settle)
+                arbiter.check(token)
+
+                # Pen-down -> trace exact resampled curve -> pen-up
+                if _IS_WIN:
+                    _win_btn("left", True)
+                else:
+                    pyautogui.mouseDown(button="left")
+                try:
+                    time.sleep(down_settle)
+                    for px, py in dense[1:]:
+                        arbiter.check(token)
+                        cx, cy = _clamp(px, py)
+                        if _IS_WIN:
+                            _win_move_abs(cx, cy)
+                        else:
+                            pyautogui.moveTo(cx, cy, duration=0.0)
+                        drawn_points += 1
+                        if pt_delay > 0:
+                            time.sleep(pt_delay)
+                finally:
+                    if _IS_WIN:
+                        _win_btn("left", False)
+                    else:
+                        pyautogui.mouseUp(button="left")
+                time.sleep(up_settle)
+                drawn_strokes += 1
+
+    except ActionCancelled as e:
+        _release_all_held()
+        return Act(
+            ok=False,
+            action="draw_strokes",
+            error=f"aborted: {e.reason} after {drawn_strokes}/{len(strokes)} strokes",
+            detail=f"{drawn_strokes} strokes, {drawn_points} pts in {time.monotonic() - t0:.1f}s",
+        )
+    except Exception as e:
+        _release_all_held()
+        return _fail(
+            "draw_strokes",
+            f"drawing stopped: {e} after {drawn_strokes}/{len(strokes)} strokes",
+            detail=f"{drawn_strokes} strokes, {drawn_points} pts",
+        )
+
+    elapsed = time.monotonic() - t0
+    return Act(
+        ok=True,
+        action="draw_strokes",
+        detail=f"{drawn_strokes} strokes, {drawn_points} pts in {elapsed:.1f}s",
+    )
 
 
 # What one notch of a mouse wheel is, in the unit each platform's scroll call
@@ -521,15 +960,12 @@ def _wheel(direction: str, notches: int) -> None:
     # Up and right are positive on every platform's scroll API.
     sign = 1 if d.startswith(("u", "r")) else -1
     amount = sign * notches * _NOTCH.get(_OS, 1)
+    if _IS_WIN:
+        # Tagged native SendInput wheel/hwheel (no pyautogui mis-scaling or untagged event)
+        _win_wheel(amount, horizontal=horizontal)
+        return
     if not horizontal:
         pyautogui.scroll(amount)
-        return
-    if _OS == "windows":
-        # pyautogui's Windows hscroll is literally its vertical scroll, so a
-        # horizontal request scrolled the page down. MOUSEEVENTF_HWHEEL is the
-        # real horizontal wheel.
-        import ctypes
-        ctypes.WinDLL("user32").mouse_event(0x01000, 0, 0, int(amount), 0)
         return
     pyautogui.hscroll(amount)
 
@@ -547,23 +983,23 @@ def scroll(direction: str = "down", amount: int = 3, *,
         return _fail("scroll", why)
 
     label, origin = "", ""
-    if target is not None:
-        point, refusal = _resolve(target, "scroll")
-        if refusal is not None:
-            return refusal
-        assert point is not None
-        label, origin = point.label, point.origin
-        try:
-            pyautogui.moveTo(point.x, point.y, duration=MOVE_S)
-        except Exception as e:
-            return _fail("scroll", f"the cursor could not be moved: {e}")
-        if _lands_on_self(point.x, point.y):
-            return _fail("scroll", SELF_POINT, target=label, origin=origin)
-
-    clicks = max(1, min(20, int(amount or 3)))
+    clicks = max(1, min(60, int(amount or 3)))
     try:
-        _wheel(str(direction or "down"), clicks)
-        time.sleep(AFTER_KEY_S)
+        with arbiter.action("scroll") as token:
+            if target is not None:
+                point, refusal = _resolve(target, "scroll")
+                if refusal is not None:
+                    return refusal
+                assert point is not None
+                label, origin = point.label, point.origin
+                _move_to(point, token=token)
+                if _lands_on_self(point.x, point.y):
+                    return _fail("scroll", SELF_POINT, target=label, origin=origin)
+            arbiter.check(token)
+            _wheel(str(direction or "down"), clicks)
+            arbiter.sleep(AFTER_KEY_S, token)
+    except ActionCancelled as e:
+        return _fail("scroll", f"aborted: {e.reason}", target=label, origin=origin)
     except Exception as e:
         return _fail("scroll", f"the scroll could not be delivered: {e}")
 
@@ -636,13 +1072,23 @@ def press(keys: str, *, presses: int = 1) -> Act:
 
     presses = max(1, min(50, int(presses or 1)))
     try:
-        for _ in range(presses):
-            if len(parts) == 1:
-                pyautogui.press(parts[0])
-            else:
-                pyautogui.hotkey(*parts)
-            time.sleep(AFTER_KEY_S)
+        with arbiter.action("press") as token:
+            for _ in range(presses):
+                arbiter.check(token)
+                used_win = False
+                if _IS_WIN:
+                    used_win = _win_hotkey(parts)
+                if not used_win:
+                    if len(parts) == 1:
+                        pyautogui.press(parts[0])
+                    else:
+                        pyautogui.hotkey(*parts)
+                arbiter.sleep(AFTER_KEY_S, token)
+    except ActionCancelled as e:
+        _release_all_held()
+        return _fail("press", f"aborted: {e.reason}", target="+".join(parts))
     except Exception as e:
+        _release_all_held()
         if type(e).__name__ == "FailSafeException":
             return _fail("press", "aborted by the mouse-corner failsafe")
         return _fail("press", f"the keystroke could not be delivered: {e}")
@@ -703,33 +1149,39 @@ def type_text(text: str, *, target: Optional[Target] = None,
     label, origin = "", ""
     warnings: list[str] = []
 
-    if target is not None:
-        point, refusal = _resolve(target, "type", for_typing=True)
-        if refusal is not None:
-            return refusal
-        assert point is not None
-        label, origin = point.label, point.origin
-        clicked = click(target)
-        if not clicked.ok:
-            return _fail("type", f"the field could not be focused: {clicked.error}",
-                         target=label, origin=origin)
-        time.sleep(HOVER_S)
-    elif _self_has_keyboard():
-        return _fail("type", SELF_FOCUS)
-
-    if clear_first:
-        if target is None:
-            warnings.append("nothing was cleared first, because no field was "
-                            "named and select-all would have hit whatever has "
-                            "the keyboard")
-        else:
-            cleared = press("ctrl+a")
-            if cleared.ok:
-                press("delete")
-
     try:
-        how, error = _deliver_text(text)
+        with arbiter.action("type") as token:
+            if target is not None:
+                point, refusal = _resolve(target, "type", for_typing=True)
+                if refusal is not None:
+                    return refusal
+                assert point is not None
+                label, origin = point.label, point.origin
+                clicked = click(target)
+                if not clicked.ok:
+                    return _fail("type", f"the field could not be focused: {clicked.error}",
+                                 target=label, origin=origin)
+                arbiter.sleep(HOVER_S, token)
+            elif _self_has_keyboard():
+                return _fail("type", SELF_FOCUS)
+
+            if clear_first:
+                if target is None:
+                    warnings.append("nothing was cleared first, because no field was "
+                                    "named and select-all would have hit whatever has "
+                                    "the keyboard")
+                else:
+                    cleared = press("ctrl+a")
+                    if cleared.ok:
+                        press("delete")
+
+            arbiter.check(token)
+            how, error = _deliver_text(text)
+    except ActionCancelled as e:
+        _release_all_held()
+        return _fail("type", f"aborted: {e.reason}", target=label, origin=origin)
     except Exception as e:
+        _release_all_held()
         if type(e).__name__ == "FailSafeException":
             return _fail("type", "aborted by the mouse-corner failsafe")
         how, error = "", str(e)
@@ -817,7 +1269,7 @@ def _type_windows(text: str) -> Optional[str]:
     def key(vk: int = 0, scan: int = 0, flags: int = 0) -> None:
         record = INPUT(type=INPUT_KEYBOARD)
         record.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
-                               dwExtraInfo=0)
+                               dwExtraInfo=EVARIS_INPUT_MAGIC)
         records.append(record)
 
     for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
@@ -836,6 +1288,8 @@ def _type_windows(text: str) -> Optional[str]:
     # message queue slowly drops characters from one enormous burst.
     batch = 64
     for start in range(0, len(records), batch):
+        if arbiter.is_cancelled():
+            raise ActionCancelled(arbiter.stop_reason or "stopped by user")
         chunk = records[start:start + batch]
         array = (INPUT * len(chunk))(*chunk)
         sent = user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
@@ -922,7 +1376,8 @@ def _paste(text: str) -> Optional[str]:
 
     time.sleep(CLIPBOARD_S)
     try:
-        pyautogui.hotkey(normalise_key("ctrl"), "v")
+        if not (_IS_WIN and _win_hotkey(["ctrl", "v"])):
+            pyautogui.hotkey(normalise_key("ctrl"), "v")
         time.sleep(CLIPBOARD_S * 2)
     finally:
         # Restored in a finally block on purpose: a failed paste is no reason

@@ -44,6 +44,8 @@ except Exception as _e:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
+import gc
+import os
 import re
 import threading
 import time
@@ -53,6 +55,12 @@ import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+
+# Cap BLAS/OpenMP thread arenas before importing NumPy/SciPy/OpenCV: on 16+
+# core CPUs default thread pools reserve ~500 MB Private commit per BLAS DLL.
+for _thr_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_thr_var, "2")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import sounddevice as sd
 import numpy as np
@@ -83,10 +91,13 @@ from actions.background_monitor import (
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_active_voice, get_assistant_model, get_brief_enabled,
-    get_media_resolution, get_proactive_audio_enabled,
+    get_live_screen_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_wake_word_enabled, save_live_screen_enabled, save_wake_word_enabled,
+    get_input_device, get_output_device,
 )
+from core.input_arbiter       import arbiter as _input_arbiter
+from core.live_screen         import live_screen as _live_screen
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
@@ -469,18 +480,16 @@ TOOL_DECLARATIONS = [
     {
         "name": "screen_process",
         "description": (
-            "Captures the screen or webcam image and lets you analyze it. "
-            "MUST be called when user asks what is on screen, what you see, "
-            "look at camera, analyze my screen, etc. "
-            "You have NO visual ability without this tool. "
-            "After the image is captured it is sent directly to you — describe what you see and answer the user's question. "
+            "Reads a fresh high-resolution frame from the live screen stream or captures the webcam image "
+            "for detailed inspection. While Live Screen is on you already see continuous updates of the "
+            "user's screen; call this when you need a sharp frame right now or to inspect the webcam. "
             "When using camera: the live view stays open until user says close it or calls close_camera."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "angle": {"type": "STRING", "description": "'screen' to capture display, 'camera' for webcam. Default: 'screen'"},
-                "text":  {"type": "STRING", "description": "The question or instruction about the captured image"}
+                "angle": {"type": "STRING", "description": "'screen' to inspect the live display, 'camera' for webcam. Default: 'screen'"},
+                "text":  {"type": "STRING", "description": "The question or instruction about the screen or camera image"}
             },
             "required": ["text"]
         }
@@ -660,7 +669,8 @@ class EvarisLive:
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
         self.ui             = ui
-        self._asst_name     = "JARVI    S"   # updated each session from config
+        self._asst_name     = "EVARIS"   # updated each session from config
+        self._last_model_mode: str | None = None
         self.session              = None
         self.audio_in_queue       = None
         self.out_queue            = None
@@ -716,6 +726,12 @@ class EvarisLive:
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_audio_device_change = self._on_audio_device_change
+        self.ui.on_live_screen_toggle  = self.set_live_screen_enabled
+        self._live_screen_enabled      = get_live_screen_enabled()
+        self._ws_send_lock: asyncio.Lock | None = None
+        self._tool_resp_lock: asyncio.Lock | None = None
+        self._active_control_tasks: set[asyncio.Task] = set()
+        _input_arbiter.add_state_listener(self._on_arbiter_state)
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
 
@@ -1017,6 +1033,16 @@ class EvarisLive:
         """Routines stop firing; a running background task stops after the round
         in flight and stays `running` on disk, which the next launch resumes."""
         try:
+            _input_arbiter.cancel("shutting down")
+            _live_screen.stop()
+        except Exception as e:
+            print(f"[LiveScreen] shutdown: {e}")
+        if "actions._local_worker" in sys.modules:
+            try:
+                sys.modules["actions._local_worker"].terminate_active_workers()
+            except Exception:
+                pass
+        try:
             if getattr(self, "_routines", None) is not None:
                 self._routines.shutdown()
         except Exception as e:
@@ -1222,7 +1248,8 @@ class EvarisLive:
         is that it restores the voice with it — which would make the picker
         appear to do nothing. Losing context here is acceptable because changing
         voice is a deliberate, rare act; losing it on a dropped packet was not."""
-        self.request_reconnect(keep_context=False, reason="new voice")
+        self._resume_handle = None
+        self.request_reconnect(keep_context=False, reason="model / voice switch")
 
     def _on_audio_device_change(self):
         """Microphone or speaker changed. Both streams are opened inside the
@@ -1306,6 +1333,30 @@ class EvarisLive:
         return (url, key, f"{url}/auto-login?key={key}", manual,
                 getattr(self._dashboard, "_bind_error", "") or "")
 
+    def set_live_screen_enabled(self, enabled: bool) -> None:
+        """Toggle continuous adaptive live screen perception on/off immediately."""
+        on = bool(enabled)
+        self._live_screen_enabled = on
+        save_live_screen_enabled(on)
+        _live_screen.pause(not on)
+        if on:
+            _live_screen.start()
+            _live_screen.boost(4.0)
+        self.ui.write_log(
+            "SYS: Live screen perception enabled." if on
+            else "SYS: Live screen perception paused."
+        )
+
+    def _on_arbiter_state(self, active: bool, _label: str) -> None:
+        """Reflect active mouse/keyboard execution in the UI so Stop lights up."""
+        try:
+            if active:
+                self.ui.set_state("PROCESSING")
+            elif not self.ui.muted and not self._is_speaking:
+                self.ui.set_state("LISTENING")
+        except Exception:
+            pass
+
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
@@ -1315,6 +1366,13 @@ class EvarisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say the wake word or tap WAKE NOW first.")
             return
+        # Redirect / override: if an automated computer action is running when
+        # the user gives a new command, cancel the stale action immediately so
+        # the new instruction takes precedence.
+        if _input_arbiter.active:
+            _input_arbiter.cancel("redirected by new command")
+        if self._live_screen_enabled:
+            _live_screen.boost(6.0)
         self._append_short_term("User", text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
@@ -1416,8 +1474,26 @@ class EvarisLive:
             pass
 
     def interrupt(self) -> None:
-        """Stop EVARIS mid-speech: drain queued audio and open mic immediately."""
+        """Stop EVARIS mid-speech AND immediately abort any active computer action."""
         self._interrupted = True
+        try:
+            _input_arbiter.cancel("stopped by user")
+        except Exception:
+            pass
+        if "actions._local_worker" in sys.modules:
+            try:
+                sys.modules["actions._local_worker"].terminate_active_workers()
+            except Exception:
+                pass
+        for t in list(self._active_control_tasks):
+            try:
+                if not t.done():
+                    if self._loop is not None and self._loop.is_running():
+                        self._loop.call_soon_threadsafe(t.cancel)
+                    else:
+                        t.cancel()
+            except Exception:
+                pass
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -1475,6 +1551,11 @@ class EvarisLive:
             _user_name = ""
 
         # Active persona identity: Vision must always identify as Vision, not EVARIS.
+        # If the character submodel changed, force a clean session (never resume
+        # the previous persona's handle on Gemini Live).
+        if self._last_model_mode is not None and self._last_model_mode != _model_mode:
+            self._resume_handle = None
+        self._last_model_mode = _model_mode
         self._asst_name = "Vision" if _model_mode == "vision" else _base_name
 
         memory     = load_memory()
@@ -1569,10 +1650,16 @@ class EvarisLive:
         _shared_hist = self._recent_history[-24:] if self._recent_history else format_conversation_history(max_turns=24)
         if self._resume_handle is None and _shared_hist:
             recent_block = "\n".join(_shared_hist)
+            persona_note = (
+                "\n[ACTIVE PERSONA NOW: Vision. Any prior 'EVARIS:' turns above were spoken "
+                "before the user switched to you — answer strictly as Vision, NEVER as EVARIS.]\n"
+                if _model_mode == "vision" else
+                f"\n[ACTIVE PERSONA NOW: {self._asst_name}. Answer strictly as {self._asst_name}.]\n"
+            )
             parts.append(
                 "[RECENT CONVERSATION — shared unbroken history across personas; note the speaker tags (User:, EVARIS:, Vision:)]\n"
                 + recent_block
-                + "\n"
+                + persona_note
             )
         parts.append(sys_prompt)
 
@@ -1735,7 +1822,7 @@ class EvarisLive:
             elif name == "screen_process":
                 import time as _t_mod
                 _now = _t_mod.monotonic()
-                _cooldown = 4.0  # seconds — covers echo window after speaking ends
+                _cooldown = 0.6  # short echo-duplicate guard (live buffer makes capture instant)
                 if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
                     _wait = max(0, _cooldown - (_now - self._vision_last_time))
                     print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
@@ -1752,17 +1839,15 @@ class EvarisLive:
                         print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
                         _stall = "camera"
                     else:
+                        _live_screen.boost(6.0)
                         img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
-                        print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
+                        print(f"[Vision] 🖥️  Live screen frame: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
                     # The image is attached to this same exchange, so there is
-                    # nothing to stall for and nothing to announce. Asking for an
-                    # acknowledgement here is what produced two spoken answers —
-                    # the model filled that turn by answering the question from
-                    # imagination, then answered it again once it could see.
+                    # nothing to stall for and nothing to announce.
                     result = (
-                        f"[VISION_ACTIVE] {_stall.capitalize()} captured and attached to this "
+                        f"[VISION_ACTIVE] Fresh {_stall} frame attached to this "
                         f"same exchange. Do not acknowledge and do not answer yet — the image "
                         f"is arriving with this result. Reply once, from what you actually see "
                         f"in it."
@@ -1904,6 +1989,14 @@ class EvarisLive:
             **_extra
         )
 
+    async def _send_realtime_safe(self, **kw):
+        """Serialize audio and live-video frames onto the single Live WebSocket."""
+        lock = self._ws_send_lock
+        if lock is None:
+            return await self.session.send_realtime_input(**kw)
+        async with lock:
+            return await self.session.send_realtime_input(**kw)
+
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
@@ -1912,7 +2005,7 @@ class EvarisLive:
             # mic / phone PCM through the new `audio` field instead. Queue items
             # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
             # the phone relay.
-            await self.session.send_realtime_input(
+            await self._send_realtime_safe(
                 audio=types.Blob(
                     data=msg["data"],
                     mime_type=msg.get("mime_type", "audio/pcm"),
@@ -2064,7 +2157,7 @@ class EvarisLive:
         # face in the middle of it — got read as a photo of the user. What the
         # label *means* is explained once, in the generated [SELF] block.
         src = ("[IMAGE SOURCE: WEBCAM]" if angle == "camera"
-               else "[IMAGE SOURCE: SCREEN CAPTURE]")
+               else f"[IMAGE SOURCE: SCREEN CAPTURE]\n{_live_screen.context_summary()}")
         await self.session.send_client_content(
             turns={"role": "user", "parts": [
                 {"inline_data": {"mime_type": mime_t, "data": b64}},
@@ -2141,11 +2234,16 @@ class EvarisLive:
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
 
+                        if getattr(sc, "interrupted", False) and _input_arbiter.active:
+                            _input_arbiter.cancel("interrupted by user speech")
+
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                if self._live_screen_enabled:
+                                    _live_screen.boost(6.0)
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2202,15 +2300,65 @@ class EvarisLive:
                                 self._keep_task(asyncio.create_task(_cam_close()))
 
                     if response.tool_call:
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
-                            print(f"[EVARIS] 📞 {fc.name}")
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses
-                        )
-                        await self._flush_pending_vision()
+                        calls = list(response.tool_call.function_calls)
+                        # Run live computer_control calls asynchronously so _receive_audio
+                        # stays responsive to voice barge-in, Stop, and redirect commands
+                        # even while an action is grounding/clicking/verifying!
+                        if calls and all(fc.name in ("computer_control", "draw_in_paint") for fc in calls):
+                            async def _run_ctrl_calls(_calls=calls):
+                                try:
+                                    frs = []
+                                    for _fc in _calls:
+                                        print(f"[EVARIS] 📞 {_fc.name}")
+                                        fr = await self._execute_tool(_fc)
+                                        frs.append(fr)
+                                    if self.session:
+                                        lock = self._tool_resp_lock
+                                        if lock is not None:
+                                            async with lock:
+                                                await self.session.send_tool_response(function_responses=frs)
+                                        else:
+                                            await self.session.send_tool_response(function_responses=frs)
+                                        await self._flush_pending_vision()
+                                except asyncio.CancelledError:
+                                    _input_arbiter.cancel("cancelled by user")
+                                    # Still close out pending tool call ids cleanly if session lives
+                                    if self.session:
+                                        try:
+                                            cancelled_frs = [
+                                                types.FunctionResponse(
+                                                    id=_fc.id,
+                                                    name=_fc.name,
+                                                    response={"result": "Action cancelled by user — yielded control."},
+                                                )
+                                                for _fc in _calls
+                                            ]
+                                            lock = self._tool_resp_lock
+                                            if lock is not None:
+                                                async with lock:
+                                                    await self.session.send_tool_response(function_responses=cancelled_frs)
+                                            else:
+                                                await self.session.send_tool_response(function_responses=cancelled_frs)
+                                        except Exception:
+                                            pass
+                                except Exception as _ce:
+                                    print(f"[EVARIS] computer_control task error: {_ce}")
+                            _ctask = asyncio.create_task(_run_ctrl_calls())
+                            self._active_control_tasks.add(_ctask)
+                            _ctask.add_done_callback(self._active_control_tasks.discard)
+                        else:
+                            fn_responses = []
+                            for fc in calls:
+                                print(f"[EVARIS] 📞 {fc.name}")
+                                fr = await self._execute_tool(fc)
+                                fn_responses.append(fr)
+                            lock = self._tool_resp_lock
+                            if lock is not None:
+                                async with lock:
+                                    await self.session.send_tool_response(function_responses=fn_responses)
+                            else:
+                                await self.session.send_tool_response(function_responses=fn_responses)
+                            await self._flush_pending_vision()
         except Exception as e:
             print(f"[EVARIS] ❌ Recv: {e}")
             traceback.print_exc()
@@ -2530,6 +2678,8 @@ class EvarisLive:
             return
         line = log_conversation_turn(sp, body, persona=self._asst_name) or f"{sp}: {body}"
         self._session_log.append(line)
+        if len(self._session_log) > 120:
+            self._session_log = self._session_log[-120:]
         self._recent_history.append(line)
         if len(self._recent_history) > max_turns:
             self._recent_history = self._recent_history[-max_turns:]
@@ -2766,6 +2916,12 @@ class EvarisLive:
         reported while there is still a Gemini session to fall back to.
         """
         if self._engine_mode() != "pipeline":
+            if "providers.registry" in sys.modules:
+                try:
+                    sys.modules["providers.registry"].reset()
+                    gc.collect()
+                except Exception:
+                    pass
             return None
         try:
             from memory.config_manager import get_pipeline, get_provider_config
@@ -2793,9 +2949,11 @@ class EvarisLive:
             if ensure is not None:
                 try:
                     seen = ensure(lambda v, _id=llm_id: save_provider_config(_id, v))
-                    self.ui.write_log(
-                        f"SYS: {llm_id} "
-                        + ("can see images." if seen else "is text only."))
+                    note = (f"SYS: {llm_id} "
+                            + ("can see images." if seen else "is text only."))
+                    if note != getattr(self, "_vision_note_said", ""):
+                        self._vision_note_said = note
+                        self.ui.write_log(note)
                 except Exception as e:
                     print(f"[EVARIS] vision check skipped: {e}")
 
@@ -2967,6 +3125,9 @@ class EvarisLive:
                     self.out_queue        = asyncio.Queue(maxsize=200)
                     self._turn_done_event = asyncio.Event()
                     self._rx_deadline     = None
+                    self._ws_send_lock    = asyncio.Lock()
+                    self._tool_resp_lock  = asyncio.Lock()
+                    self._active_control_tasks.clear()
 
                     # Reset transient state that must not carry over from a previous session
                     self._pending_vision       = None
@@ -3044,6 +3205,25 @@ class EvarisLive:
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
+                    if self._engine_caps is None:
+                        _live_screen.pause(not self._live_screen_enabled)
+                        if self._live_screen_enabled:
+                            _live_screen.start()
+                        class _SerializedSessionProxy:
+                            def __init__(self, outer):
+                                self._outer = outer
+                            async def send_realtime_input(self, **kw):
+                                return await self._outer._send_realtime_safe(**kw)
+                        tg.create_task(
+                            _live_screen.stream_to_live_session(
+                                _SerializedSessionProxy(self),
+                                is_enabled=lambda: self._live_screen_enabled,
+                                is_awake=lambda: (not self._wake_enabled or self._awake),
+                                on_unsupported=lambda msg: self.ui.write_log(
+                                    f"SYS: Live video stream unavailable on this model ({msg})."
+                                ),
+                            )
+                        )
                     tg.create_task(self._run_system_monitor())
                     if self._routines is None:
                         # Routines did not load: the fixed schedules they replaced.

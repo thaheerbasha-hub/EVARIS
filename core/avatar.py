@@ -102,10 +102,33 @@ def _get_vision_assets() -> dict | None:
             "span": np.ascontiguousarray(data["span"], dtype=np.float32),
             "tex": np.ascontiguousarray(tex, dtype=np.uint8),
             "detail": np.ascontiguousarray(detail, dtype=np.uint8) if detail is not None else None,
+            "tex_path": tex_p,
+            "det_path": det_p,
         }
     except Exception:
         _VISION_CACHE = None
     return _VISION_CACHE
+
+
+def _ensure_vision_textures(va: dict) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Lazily reload 4K texture arrays only if not currently held in CPU RAM."""
+    tex = va.get("tex")
+    det = va.get("detail")
+    if tex is not None:
+        return tex, det
+    try:
+        from PIL import Image
+        tex_p = va.get("tex_path")
+        det_p = va.get("det_path")
+        if tex_p is not None and Path(tex_p).is_file():
+            tex = np.ascontiguousarray(np.array(Image.open(tex_p).convert("RGBA"), dtype=np.uint8), dtype=np.uint8)
+            va["tex"] = tex
+        if det is None and det_p is not None and Path(det_p).is_file():
+            det = np.ascontiguousarray(np.array(Image.open(det_p).convert("RGB"), dtype=np.uint8), dtype=np.uint8)
+            va["detail"] = det
+    except Exception:
+        pass
+    return va.get("tex"), va.get("detail")
 
 
 _VERT_SHADER = """
@@ -215,18 +238,18 @@ void main() {
     }
 
     // Subtle animated corneal highlight shift in 4K iris sockets
-    vec2 el_c = vec2(0.44336, 0.34180);
-    vec2 er_c = vec2(0.55908, 0.34277);
+    vec2 el_c = vec2(0.44083, 0.34334);
+    vec2 er_c = vec2(0.55917, 0.34334);
     for (int ei = 0; ei < 2; ++ei) {
         vec2 ec = (ei == 0) ? el_c : er_c;
-        vec2 g_off = vec2(u_gaze.x * 0.0022, -u_gaze.y * 0.0018);
+        vec2 g_off = vec2(u_gaze.x * 0.0008, -u_gaze.y * 0.0007);
         vec2 d_iris = (v_uv - (ec + g_off)) * vec2(1.0, 0.5);
         float gd = dot(d_iris, d_iris);
-        col += vec3(0.65, 0.88, 1.0) * (exp(-gd * 320000.0) * 0.18);
+        col += vec3(0.65, 0.88, 1.0) * (exp(-gd * 360000.0) * 0.10);
 
         // Smooth organic upper eyelid blink in UV coordinates
         if (u_blink > 0.02) {
-            vec2 de = (v_uv - ec) / vec2(0.021, 0.018);
+            vec2 de = (v_uv - ec) / vec2(0.025, 0.018);
             float e_mask = clamp(1.0 - dot(de, de), 0.0, 1.0);
             float v_top = ec.y - 0.015;
             float v_bot = v_top + 0.034 * u_blink;
@@ -343,9 +366,13 @@ class _VisionGLRenderer:
             gl.glVertexAttribPointer(3, 4, gl.GL_FLOAT, gl.GL_FALSE, stride, gl.ctypes.c_void_p(32))
             gl.glBindVertexArray(0)
 
+            tex, det = _ensure_vision_textures(va)
+            if tex is None:
+                self._failed = True
+                return False
+
             tex_id = gl.glGenTextures(1)
             gl.glBindTexture(gl.GL_TEXTURE_2D, tex_id)
-            tex = va["tex"]
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, tex.shape[1], tex.shape[0], 0,
                             gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, tex)
             gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
@@ -359,7 +386,6 @@ class _VisionGLRenderer:
                 pass
 
             det_id = 0
-            det = va.get("detail")
             if det is not None:
                 det_id = gl.glGenTextures(1)
                 gl.glBindTexture(gl.GL_TEXTURE_2D, det_id)
@@ -372,6 +398,10 @@ class _VisionGLRenderer:
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
 
             ctx.doneCurrent()
+            # Textures now reside inside OpenGL VRAM; drop the ~117 MB CPU copies
+            # (CPU fallback reloads lazily from disk only if ever needed).
+            va["tex"] = None
+            va["detail"] = None
             self._surf = surf
             self._ctx = ctx
             self._prog = prog
@@ -384,6 +414,46 @@ class _VisionGLRenderer:
         except Exception:
             self._failed = True
             return False
+
+    def release(self) -> None:
+        """Free OpenGL textures, VBO/VAO, and FBOs cleanly when leaving Vision mode."""
+        try:
+            if self._ctx is not None and self._surf is not None and self._ctx.makeCurrent(self._surf):
+                for tid in (self._tex_id, self._det_id):
+                    if tid:
+                        try:
+                            gl.glDeleteTextures(1, [tid])
+                        except Exception:
+                            pass
+                if self._vbo:
+                    try:
+                        gl.glDeleteBuffers(1, [self._vbo])
+                    except Exception:
+                        pass
+                if self._vao:
+                    try:
+                        gl.glDeleteVertexArrays(1, [self._vao])
+                    except Exception:
+                        pass
+                if self._prog:
+                    try:
+                        gl.glDeleteProgram(self._prog)
+                    except Exception:
+                        pass
+                self._ctx.doneCurrent()
+        except Exception:
+            pass
+        self._tex_id = 0
+        self._det_id = 0
+        self._vbo = 0
+        self._vao = 0
+        self._prog = 0
+        self._msaa_fbo = None
+        self._res_fbo = None
+        self._fbo_sz = (0, 0)
+        self._ctx = None
+        self._surf = None
+        self._ready = False
 
     def render(self, bw: int, bh: int, rot: np.ndarray, brow: float, wide: float,
                mouth: float, blink: float, glow: float, gaze: list[float],
@@ -668,6 +738,10 @@ class HoloAvatar:
                 if self._gl_vision is None and _HAS_GL:
                     self._gl_vision = _VisionGLRenderer(self._vision_assets)
                 return
+        if self._gl_vision is not None:
+            self._gl_vision.release()
+            self._gl_vision = None
+        self._vv = None
         self.SPAN = self._hologram_span
 
     # ── animation ───────────────────────────────────────────────────────────
@@ -1072,11 +1146,39 @@ class HoloAvatar:
         return self._vis_lut_cache
 
     def _lut(self, bg: QColor, primary: QColor):
-        """Cached ramp of opaque surface brushes from `bg` to `primary`."""
+        """Cached ramp of opaque surface brushes matching both Bright (porcelain-silver)
+        and Dark (matte graphite-slate) themes with subtle coral rim warmth."""
         key = (bg.rgb(), primary.rgb())
         if self._lut_key != key:
-            self._lut_cache = [QBrush(_blend(bg, primary, 255.0 * (i + 0.5) / _LUT_N))
-                               for i in range(_LUT_N)]
+            if bg.lightnessF() > 0.5:
+                stops = [
+                    (0.00, (176, 184, 198)),
+                    (0.32, (206, 212, 224)),
+                    (0.65, (232, 236, 243)),
+                    (0.88, (247, 246, 248)),
+                    (1.00, (255, 250, 248)),
+                ]
+            else:
+                stops = [
+                    (0.00, (24, 28, 36)),
+                    (0.32, (42, 48, 60)),
+                    (0.65, (68, 76, 92)),
+                    (0.88, (108, 116, 134)),
+                    (1.00, (158, 166, 184)),
+                ]
+            lut = []
+            for i in range(_LUT_N):
+                t = (i + 0.5) / _LUT_N
+                sc = self._ramp_color(stops, t)
+                if t > 0.72:
+                    k = (t - 0.72) / 0.28 * (0.14 if bg.lightnessF() > 0.5 else 0.20)
+                    sc = QColor(
+                        int(sc.red() + (primary.red() - sc.red()) * k),
+                        int(sc.green() + (primary.green() - sc.green()) * k),
+                        int(sc.blue() + (primary.blue() - sc.blue()) * k),
+                    )
+                lut.append(QBrush(sc))
+            self._lut_cache = lut
             self._lut_key = key
         return self._lut_cache
 
@@ -1268,7 +1370,9 @@ class HoloAvatar:
                 w0 = 1.0 - w1 - w2
 
                 uv_p = w0[:, None] * tri_uv[tids, 0] + w1[:, None] * tri_uv[tids, 1] + w2[:, None] * tri_uv[tids, 2]
-                tex = va["tex"]
+                tex, _ = _ensure_vision_textures(va)
+                if tex is None:
+                    return
                 ht, wt = tex.shape[:2]
                 fx = (uv_p[:, 0] % 1.0) * wt
                 fy = np.clip(uv_p[:, 1] * (ht - 1), 0.0, ht - 1.001)
@@ -1607,7 +1711,9 @@ class HoloAvatar:
         quad = np.stack([xs[e0], ys[e0], xs[e1], ys[e1]], axis=1).tolist()
         lines = [QLineF(q[0], q[1], q[2], q[3]) for q in quad]
 
-        skin = _blend(bg, primary, 132) if self.shaded else bg
+        light_bg = bg.lightnessF() > 0.5
+        skin = (QColor(228, 232, 240) if light_bg else QColor(60, 68, 82)) if self.shaded else bg
+        wire_col = QColor(148, 156, 172) if light_bg else QColor(168, 176, 194)
         p.setBrush(Qt.BrushStyle.NoBrush)
         for b in range(_BUCKETS):
             lo, hi = int(bounds[b]), int(bounds[b + 1])
@@ -1616,12 +1722,15 @@ class HoloAvatar:
             seg = lines[lo:hi]
             a = 255.0 * min(1.0, (b + 0.5) / _BUCKETS)
             if self.shaded:
-                # These sit on lit skin, so pre-mix against a representative
-                # *skin* tone rather than the background — same fast opaque
-                # path, and the lines still read as highlights over the face.
-                p.setPen(QPen(_blend(skin, primary, a * 0.75), 1.0))
+                t_c = min(0.45, 0.08 + 0.30 * amp) if b >= _BUCKETS - 1 else 0.0
+                wc = QColor(
+                    int(wire_col.red() + (primary.red() - wire_col.red()) * t_c),
+                    int(wire_col.green() + (primary.green() - wire_col.green()) * t_c),
+                    int(wire_col.blue() + (primary.blue() - wire_col.blue()) * t_c),
+                )
+                p.setPen(QPen(_blend(skin, wc, a * (0.42 if light_bg else 0.48)), 0.9))
             else:
-                p.setPen(QPen(_blend(bg, primary, a), 1.0))
+                p.setPen(QPen(_blend(bg, wire_col, a * 0.55), 1.0))
             p.drawLines(seg)
 
     # ── face ────────────────────────────────────────────────────────────────
@@ -1682,10 +1791,11 @@ class HoloAvatar:
                 p.setPen(QPen(QColor(54, 14, 24, int(225 * face)), 1.5))
                 p.drawPolygon(poly)
             else:
-                p.setBrush(QBrush(_blend(bg, primary, 22)))       # socket shadow
+                light_bg = bg.lightnessF() > 0.5
+                p.setBrush(QBrush(QColor(214, 219, 228, int(210 * face)) if light_bg else QColor(18, 22, 30, int(225 * face))))
                 p.drawPolygon(poly)
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(_c(primary, 210 * face), 1.3))      # lid line
+                p.setPen(QPen(QColor(118, 126, 142, int(190 * face)) if light_bg else QColor(176, 184, 200, int(170 * face)), 1.3))
                 p.drawPolygon(poly)
 
                 if vis > 0.35:
@@ -1694,11 +1804,24 @@ class HoloAvatar:
                     gy = br.center().y() + self._gaze[1] * br.height() * 0.20
                     cpt = QPointF(gx, gy)
                     rad = min(br.height() * 0.62, br.width() * 0.20)
+                    # Soft warm peach-coral eye glow for both Bright and Dark themes
+                    eg = QRadialGradient(cpt, rad * 2.1)
+                    eg.setColorAt(0.0, _c(accent, (145 if light_bg else 180) * face * vis + 55 * amp * face * vis))
+                    eg.setColorAt(0.45, _c(accent, (55 if light_bg else 80) * face * vis + 35 * amp * face * vis))
+                    eg.setColorAt(1.0, _c(accent, 0))
                     p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QBrush(_c(accent, (70 + 60 * amp) * face * vis)))
-                    p.drawEllipse(cpt, rad, rad * vis)            # iris
-                    p.setBrush(QBrush(_c(accent, 245 * face * vis)))
-                    p.drawEllipse(cpt, rad * 0.42, rad * 0.42 * vis)   # pupil
+                    p.setBrush(QBrush(eg))
+                    p.drawEllipse(cpt, rad * 2.1, rad * 1.8 * vis)
+                    iris_c = QColor(
+                        min(255, accent.red() + 28),
+                        min(255, accent.green() + 48),
+                        min(255, accent.blue() + 42),
+                        int((195 + 35 * amp) * face * vis),
+                    )
+                    p.setBrush(QBrush(iris_c))
+                    p.drawEllipse(cpt, rad * 0.92, rad * 0.92 * vis)
+                    p.setBrush(QBrush(QColor(255, 250, 246, int(240 * face * vis))))
+                    p.drawEllipse(cpt, rad * 0.44, rad * 0.44 * vis)
 
         # ── brows ───────────────────────────────────────────────────────────
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1708,7 +1831,8 @@ class HoloAvatar:
                 idx = lm[key][1:-1] if len(lm[key]) > 3 else lm[key]
                 p.drawPolyline(self._ring(xs, ys, idx))
         else:
-            p.setPen(QPen(_c(primary, 150 * face), 1.7))
+            brow_col = QColor(124, 132, 148) if bg.lightnessF() > 0.5 else QColor(172, 180, 198)
+            p.setPen(QPen(_c(brow_col, (125 if bg.lightnessF() > 0.5 else 140) * face), 1.6))
             for key in ("brow_l", "brow_r"):
                 idx = lm[key]
                 p.drawPolyline(self._ring(xs, ys, idx))
@@ -1744,26 +1868,40 @@ class HoloAvatar:
             p.setPen(QPen(QColor(82, 20, 36, int(115 * face)), 1.0))
             p.drawPolygon(outer)
         else:
+            light_bg = bg.lightnessF() > 0.5
             p.setPen(Qt.PenStyle.NoPen)
             if self._mouth > 0.02:
-                p.setBrush(QBrush(_blend(bg, primary, 16 + 26 * self._mouth)))
-                p.drawPolygon(inner)
+                if light_bg:
+                    p.setBrush(QBrush(QColor(112, 118, 132, int((150 + 70 * self._mouth) * face))))
+                    p.drawPolygon(inner)
 
-                ux, uy = xs[self._lip_up], ys[self._lip_up]
-                th = open_h * 0.30
-                pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
-                pts += [QPointF(float(x), float(y) + th)
-                        for x, y in zip(ux[::-1], uy[::-1])]
-                p.setBrush(QBrush(_blend(bg, primary, 150 + 60 * self._mouth)))
-                p.drawPolygon(QPolygonF(pts))
+                    ux, uy = xs[self._lip_up], ys[self._lip_up]
+                    th = open_h * 0.30
+                    pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
+                    pts += [QPointF(float(x), float(y) + th)
+                            for x, y in zip(ux[::-1], uy[::-1])]
+                    p.setBrush(QBrush(QColor(250, 250, 252, int((200 + 45 * self._mouth) * face))))
+                    p.drawPolygon(QPolygonF(pts))
+                else:
+                    p.setBrush(QBrush(_blend(bg, primary, 16 + 26 * self._mouth)))
+                    p.drawPolygon(inner)
 
-                p.setBrush(QBrush(_c(accent, 40 * self._mouth * face)))
-                p.drawPolygon(inner)
+                    ux, uy = xs[self._lip_up], ys[self._lip_up]
+                    th = open_h * 0.30
+                    pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
+                    pts += [QPointF(float(x), float(y) + th)
+                            for x, y in zip(ux[::-1], uy[::-1])]
+                    p.setBrush(QBrush(_blend(bg, primary, 150 + 60 * self._mouth)))
+                    p.drawPolygon(QPolygonF(pts))
 
+                    p.setBrush(QBrush(_c(accent, 40 * self._mouth * face)))
+                    p.drawPolygon(inner)
+
+            lip_col = QColor(126, 134, 150) if light_bg else QColor(168, 176, 194)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(_c(primary, (150 + 70 * self._mouth) * face), 1.3))
+            p.setPen(QPen(_c(lip_col, (145 + 60 * self._mouth) * face), 1.3))
             p.drawPolygon(inner)                       # lip edge
-            p.setPen(QPen(_c(primary, 110 * face), 1.1))
+            p.setPen(QPen(_c(lip_col, 95 * face), 1.0))
             p.drawPolygon(outer)
 
     @staticmethod

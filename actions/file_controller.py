@@ -90,62 +90,107 @@ def _restore_from_trash(original: Path) -> str:
             f"automatically, but it is there and can be restored by hand.")
 
 
-_SAFE_ROOTS: list[Path] = [
-    Path.home(),
-]
+def _win_known_folder(guid_tuple) -> Path | None:
+    """Resolve a Windows Known Folder (follows OneDrive redirection)."""
+    if _OS != "Windows":
+        return None
+    try:
+        import ctypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_uint32),
+                        ("Data2", ctypes.c_uint16),
+                        ("Data3", ctypes.c_uint16),
+                        ("Data4", ctypes.c_ubyte * 8)]
+
+        d1, d2, d3, d4 = guid_tuple
+        fid = _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+        buf = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(fid), 0, None, ctypes.byref(buf)) == 0:
+            p = Path(buf.value)
+            ctypes.windll.ole32.CoTaskMemFree(buf)
+            if p.exists():
+                return p
+    except Exception:
+        pass
+    return None
+
+
+_WIN_FOLDER_GUIDS = {
+    "desktop":   (0xB4BFCC3A, 0xDB2C, 0x424C, (0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41)),
+    "downloads": (0x374DE290, 0x123F, 0x4565, (0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B)),
+    "documents": (0xFDD39AD0, 0x238F, 0x46AF, (0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7)),
+    "pictures":  (0x33E28130, 0x4E1E, 0x4676, (0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB)),
+    "music":     (0x4BD8D571, 0x6D19, 0x48D3, (0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43)),
+    "videos":    (0x18989B1D, 0x99B5, 0x455B, (0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC)),
+}
+
+
+def _blocked_system_roots() -> list[Path]:
+    """OS directories that EVARIS must never modify."""
+    if _OS == "Windows":
+        sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/") + "\\"
+        return [
+            Path(sys_drive) / "Windows",
+            Path(sys_drive) / "Program Files",
+            Path(sys_drive) / "Program Files (x86)",
+            Path(sys_drive) / "ProgramData",
+            Path(sys_drive) / "System Volume Information",
+            Path(sys_drive) / "$Recycle.Bin",
+            Path(sys_drive) / "Recovery",
+        ]
+    return [Path("/System"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/etc")]
+
 
 def _is_safe_path(target: Path) -> bool:
-    """Is the given path inside _SAFE_ROOTS? If not, reject the operation."""
+    """Allow full access to all user folders (including OneDrive & other drives)
+    while blocking core OS system directories."""
     try:
         resolved = target.resolve()
-        return any(
-            resolved == root.resolve() or resolved.is_relative_to(root.resolve())
-            for root in _SAFE_ROOTS
-        )
+        for bad in _blocked_system_roots():
+            bad_r = bad.resolve()
+            if resolved == bad_r or resolved.is_relative_to(bad_r):
+                return False
+        if _OS == "Windows":
+            # Allow any local drive root/folder except blocked system dirs above.
+            return bool(resolved.drive)
+        return resolved.is_relative_to(Path.home().resolve())
     except Exception:
         return False
 
-def _get_desktop() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_DESKTOP_DIR", "")
+
+def _get_user_folder(key: str, xdg_var: str, fallback_name: str) -> Path:
+    if _OS == "Windows":
+        guid = _WIN_FOLDER_GUIDS.get(key)
+        if guid:
+            p = _win_known_folder(guid)
+            if p is not None:
+                return p
+    elif _OS == "Linux":
+        xdg = os.environ.get(xdg_var, "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Desktop"
+    return Path.home() / fallback_name
+
+
+def _get_desktop() -> Path:
+    return _get_user_folder("desktop", "XDG_DESKTOP_DIR", "Desktop")
 
 def _get_downloads() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_DOWNLOAD_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
-    return Path.home() / "Downloads"
+    return _get_user_folder("downloads", "XDG_DOWNLOAD_DIR", "Downloads")
 
 def _get_documents() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_DOCUMENTS_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
-    return Path.home() / "Documents"
+    return _get_user_folder("documents", "XDG_DOCUMENTS_DIR", "Documents")
 
 def _get_pictures() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_PICTURES_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
-    return Path.home() / "Pictures"
+    return _get_user_folder("pictures", "XDG_PICTURES_DIR", "Pictures")
 
 def _get_music() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_MUSIC_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
-    return Path.home() / "Music"
+    return _get_user_folder("music", "XDG_MUSIC_DIR", "Music")
 
 def _get_videos() -> Path:
-    if _OS == "Linux":
-        xdg = os.environ.get("XDG_VIDEOS_DIR", "")
-        if xdg and Path(xdg).exists():
-            return Path(xdg)
-    return Path.home() / "Videos"
+    return _get_user_folder("videos", "XDG_VIDEOS_DIR", "Videos")
 
 
 def _resolve_path(raw: str) -> Path:
@@ -734,7 +779,7 @@ TOOL = {
             },
             "path": {
                 "type": "STRING",
-                "description": "File/folder path or shortcut: desktop, downloads, documents, home"
+                "description": "Full folder/file path (any user folder or drive, e.g. C:\\..., D:\\..., E:\\...) or shortcut: desktop, downloads, documents, pictures, music, videos, home"
             },
             "destination": {
                 "type": "STRING",

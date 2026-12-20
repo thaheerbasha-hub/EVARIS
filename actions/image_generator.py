@@ -18,12 +18,15 @@ screen (via EVARIS's HUD ``player.show_image`` or the OS viewer fallback).
 from __future__ import annotations
 
 import base64
+import gc
+import importlib.util
 import io
 import os
 import platform
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -32,6 +35,7 @@ from typing import Any
 
 from core import gemini as _gemini
 from core import outcome
+from core.input_arbiter import arbiter
 from memory.config_manager import get_base_dir, get_gemini_key
 
 _REQUEST_TIMEOUT_MS = 90_000
@@ -342,8 +346,34 @@ def _generate_gemini(
     return b"", "", "", (last_err or "no Nano Banana image model returned image data")
 
 
+def unload_local_pipeline() -> None:
+    """Drop any cached in-process diffusers pipeline and free CUDA cache."""
+    global _LOCAL_PIPE, _LOCAL_PIPE_KEY
+    with _LOCAL_LOCK:
+        pipe = _LOCAL_PIPE
+        _LOCAL_PIPE = None
+        _LOCAL_PIPE_KEY = None
+    if pipe is not None:
+        del pipe
+        gc.collect()
+        try:
+            if "torch" in sys.modules:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _resolve_local_model_id(preferred_model: str = "") -> str:
+    model_id = _MODEL_ALIASES.get(preferred_model.lower(), preferred_model) if preferred_model else ""
+    if not model_id or model_id.startswith("gemini"):
+        return DEFAULT_LOCAL_MODEL
+    return model_id
+
+
 def _load_local_pipeline(model_id: str, device: str) -> Any:
-    """Load and cache the `diffusers` pipeline configured for low idle VRAM."""
+    """Load and configure the `diffusers` pipeline for low peak VRAM."""
     global _LOCAL_PIPE, _LOCAL_PIPE_KEY
 
     import diffusers
@@ -362,6 +392,7 @@ def _load_local_pipeline(model_id: str, device: str) -> Any:
     if _LOCAL_PIPE is not None:
         _LOCAL_PIPE = None
         _LOCAL_PIPE_KEY = None
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -370,6 +401,7 @@ def _load_local_pipeline(model_id: str, device: str) -> Any:
     kwargs: dict[str, Any] = {
         "torch_dtype": dtype,
         "cache_dir": cache_dir,
+        "low_cpu_mem_usage": True,
     }
     if "sd-turbo" in model_id.lower() and "xl" not in model_id.lower():
         kwargs["safety_checker"] = None
@@ -380,9 +412,13 @@ def _load_local_pipeline(model_id: str, device: str) -> Any:
     try:
         pipe = AutoPipelineForText2Image.from_pretrained(model_id, **kwargs)
     except Exception:
-        # Fallback if model repo lacks an explicit fp16 variant tag
+        # Fallback if model repo lacks an explicit fp16 variant tag or low_cpu_mem_usage
         kwargs.pop("variant", None)
-        pipe = AutoPipelineForText2Image.from_pretrained(model_id, **kwargs)
+        try:
+            pipe = AutoPipelineForText2Image.from_pretrained(model_id, **kwargs)
+        except Exception:
+            kwargs.pop("low_cpu_mem_usage", None)
+            pipe = AutoPipelineForText2Image.from_pretrained(model_id, **kwargs)
 
     # DreamShaper XL v2 Turbo recommends DPMSolverMultistepScheduler
     if "dreamshaper" in model_id.lower() and hasattr(pipe, "scheduler"):
@@ -395,8 +431,7 @@ def _load_local_pipeline(model_id: str, device: str) -> Any:
     if hasattr(pipe, "set_progress_bar_config"):
         pipe.set_progress_bar_config(disable=True)
 
-    # Sequential stage offloading keeps peak 1024px SDXL VRAM safely inside 8 GB
-    # and returns every component to CPU RAM between generations automatically.
+    # Sequential stage offloading keeps peak 1024px SDXL VRAM safely inside 8 GB.
     if device == "cuda":
         pipe.enable_model_cpu_offload()
 
@@ -405,13 +440,13 @@ def _load_local_pipeline(model_id: str, device: str) -> Any:
     return pipe
 
 
-def _generate_local(
+def _generate_local_inproc(
     prompt: str,
     ratio: str,
     preferred_model: str = "",
     negative_prompt: str = "",
 ) -> tuple[bytes, str, str]:
-    """Generate a high-precision PNG locally for ₹0 via PyTorch + `diffusers`."""
+    """Generate a high-precision PNG in-process via PyTorch + `diffusers`."""
     try:
         import torch
     except ImportError:
@@ -422,10 +457,7 @@ def _generate_local(
     except ImportError:
         return b"", "", "diffusers is not installed (run: pip install diffusers accelerate)"
 
-    model_id = _MODEL_ALIASES.get(preferred_model.lower(), preferred_model) if preferred_model else ""
-    if not model_id or model_id.startswith("gemini"):
-        model_id = DEFAULT_LOCAL_MODEL
-
+    model_id = _resolve_local_model_id(preferred_model)
     is_sd_turbo_small = model_id == FAST_LOCAL_MODEL
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -448,6 +480,8 @@ def _generate_local(
 
     with _LOCAL_LOCK:
         pipe = _load_local_pipeline(model_id, device)
+        result = None
+        image = None
         try:
             call_kwargs: dict[str, Any] = {
                 "prompt": prompt,
@@ -465,11 +499,69 @@ def _generate_local(
             image.save(buf, format="PNG")
             return buf.getvalue(), model_id, ""
         finally:
+            del result, image, pipe
             if device == "cuda":
                 try:
                     torch.cuda.empty_cache()
                 except Exception:
                     pass
+
+
+def _generate_local(
+    prompt: str,
+    ratio: str,
+    preferred_model: str = "",
+    negative_prompt: str = "",
+) -> tuple[bytes, str, str]:
+    """Generate a high-precision PNG locally via an isolated worker process.
+
+    Running PyTorch + DreamShaper XL in a short-lived worker subprocess ensures
+    the OS reclaims 100% of the ~7 GB weights, CUDA DLLs, and WDDM commit when
+    generation finishes, keeping EVARIS's resident RAM minimal.
+    """
+    from actions._local_worker import is_in_worker, run_worker_task
+
+    if is_in_worker():
+        return _generate_local_inproc(
+            prompt=prompt,
+            ratio=ratio,
+            preferred_model=preferred_model,
+            negative_prompt=negative_prompt,
+        )
+
+    if importlib.util.find_spec("torch") is None:
+        return b"", "", "PyTorch is not installed for local image generation"
+    if importlib.util.find_spec("diffusers") is None:
+        return b"", "", "diffusers is not installed (run: pip install diffusers accelerate)"
+
+    model_id = _resolve_local_model_id(preferred_model)
+    fd, tmp_png = tempfile.mkstemp(prefix="evaris_sdxl_", suffix=".png")
+    os.close(fd)
+    out_path = Path(tmp_png)
+    start_epoch = arbiter.epoch
+    try:
+        res = run_worker_task(
+            {
+                "kind": "sdxl",
+                "prompt": prompt,
+                "ratio": ratio,
+                "preferred_model": preferred_model,
+                "negative_prompt": negative_prompt,
+                "out_png_path": str(out_path),
+            },
+            timeout_s=360.0,
+            cancel_check=lambda: arbiter.epoch != start_epoch,
+        )
+        if res.get("ok") and out_path.is_file():
+            raw = out_path.read_bytes()
+            if raw:
+                return raw, str(res.get("model") or model_id), ""
+        return b"", str(res.get("model") or ""), str(res.get("error") or "local generation failed")
+    finally:
+        try:
+            out_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _open_with_os(path: Path) -> bool:

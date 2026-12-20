@@ -217,7 +217,15 @@ def engine_name() -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 class SystemTTS:
     def __init__(self, cfg: dict):
-        self.voice = (cfg.get("voice") or "").strip()
+        # If no voice is configured, try to pick a reasonable English voice
+        # from what the machine has installed. Windows SAPI names carry a
+        # Desktop/locale suffix ("Microsoft Zira - English (United States)"),
+        # so the preferred names match as a substring rather than exactly.
+        preferred = ("Zira", "Sana", "Hazel", "David", "Mark")
+        voices = list_voices() if _SYS == "Windows" else []
+        chosen = next((v for pref in preferred for v in voices
+                       if pref.lower() in v.lower()), "")
+        self.voice = ((cfg.get("voice") or "").strip() or chosen)
         self.rate = int(cfg.get("rate") or 0)        # -10..10 on Windows
         self.caps = dict(DEFAULT_CAPS)
         self.caps["audio_out"] = True
@@ -317,30 +325,19 @@ class SystemTTS:
         """
         if voice:
             self.voice = voice
-        produced = 0
         sentences = _split(text)
-        for sentence in sentences:
-            wav = await asyncio.to_thread(self._synth_blocking, sentence)
-            pcm = audio.wav_to_pcm(wav, audio.SPEAKER_RATE)
-            produced += len(pcm)
-            for piece in audio.chunk(pcm):
-                yield piece
+        if not sentences:
+            return
 
-        # A system voice given a script it does not cover returns SUCCESS and no
-        # audio. Measured on an ordinary Windows install: the two voices present
-        # were English, and a Cyrillic sentence produced exactly zero bytes with
-        # no error anywhere. Silence that reports success is the worst failure
-        # mode there is — the assistant looks like it ignored the user, and the
-        # obvious suspicion falls on the speakers or the microphone.
-        #
-        # So it is turned into something that can be said out loud.
-        if sentences and produced == 0:
-            raise RuntimeError(
-                f"{self._engine} produced no audio for that text — the "
-                f"installed voice ({self.voice or 'system default'}) does not "
-                f"cover this script. Install a voice for this language in your "
-                f"system settings, or use a downloadable or hosted voice."
-            )
+        # Batch all sentences into ONE synthesis call to avoid spawning a
+        # new PowerShell subprocess per sentence (the main source of slowness).
+        # _synth_blocking keeps the cross-platform dispatch and, run on a
+        # worker thread, keeps the event loop free while synthesis happens.
+        wav = await asyncio.to_thread(self._synth_blocking, " ".join(sentences))
+        pcm = audio.wav_to_pcm(wav, audio.SPEAKER_RATE)
+
+        for piece in audio.chunk(pcm):
+            yield piece
 
     def probe(self) -> tuple[bool, str]:
         if not self._engine:

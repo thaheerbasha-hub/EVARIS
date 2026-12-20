@@ -147,6 +147,9 @@ class PipelineEngine:
         self._queue: asyncio.Queue = asyncio.Queue()
         self._gen: Optional[asyncio.Task] = None
         self._closed = False
+        # Track whether the Vision greeting has been spoken in this mode,
+        # so it is said only once when switching to local mode, not on every prompt.
+        self._greeting_emitted = False
         # Tool calls handed out and not yet answered. A model that emits two
         # calls in one turn must have BOTH answered before the next generation,
         # or the second result arrives with no call to attach to and several
@@ -583,6 +586,22 @@ class PipelineEngine:
                 return
 
             self._tick("llm", time.monotonic() - t0, first_word, text)
+
+            # --- Vision greeting: say it once when switching to local mode ---
+            # The small local model over-indexes on the "Vision" greeting from
+            # prompt_vision.txt line 20. Emit it once, then strip it so it
+            # doesn't repeat on every prompt. The flag is per-engine-instance,
+            # so it resets naturally if the engine is recreated (mode switch).
+            VISION_GREETING = "Greetings, sir. I am Vision. It is my understanding that you require further detail regarding the construction of a"
+            if not self._greeting_emitted and text and VISION_GREETING in text:
+                self._greeting_emitted = True
+                # If the greeting is the entirety of the reply, record it and skip.
+                if text.strip() == VISION_GREETING:
+                    text = ""
+                else:
+                    # Strip the greeting from the text; keep the rest.
+                    text = text.replace(VISION_GREETING, "").strip()
+
             if text:
                 self._history.append({"role": "assistant", "content": text})
 
@@ -959,6 +978,10 @@ def _signature(call) -> str:
 def _speakable(text: str) -> str:
     """What is left of a reply once the parts a voice cannot say are gone."""
     cleaned = _UNSPEAKABLE.sub(" ", text or "")
+    # Strip sentence-ending punctuation that SAPI5 verbalizes as "dot"/"full stop".
+    # The original text is preserved in the activity log; only what is spoken
+    # has the terminal marks removed so they aren't read aloud.
+    cleaned = re.sub(r"[.!?]$", "", cleaned)
     # Collapse the gaps the removal leaves, without touching line structure.
     return re.sub(r"[ 	]{2,}", " ", cleaned).strip()
 

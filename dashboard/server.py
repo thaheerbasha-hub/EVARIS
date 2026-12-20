@@ -869,6 +869,31 @@ class DashboardServer:
             """The client address a throttle counts against."""
             return (getattr(getattr(req, "client", None), "host", "") or "unknown")
 
+        @app.get("/favicon.ico")
+        async def favicon():
+            from core.branding import logo_path
+            p = logo_path("ico") or logo_path("icon")
+            if p is not None and p.is_file():
+                media = "image/x-icon" if p.suffix.lower() == ".ico" else "image/png"
+                return FileResponse(str(p), media_type=media)
+            return JSONResponse({"error": "not found"}, status_code=404)
+
+        @app.get("/assets/evaris_logo.png")
+        async def brand_logo():
+            from core.branding import logo_path
+            p = logo_path("ui") or logo_path("icon")
+            if p is not None and p.is_file():
+                return FileResponse(str(p), media_type="image/png")
+            return JSONResponse({"error": "not found"}, status_code=404)
+
+        @app.get("/assets/evaris_icon.png")
+        async def brand_icon():
+            from core.branding import logo_path
+            p = logo_path("icon") or logo_path("ui")
+            if p is not None and p.is_file():
+                return FileResponse(str(p), media_type="image/png")
+            return JSONResponse({"error": "not found"}, status_code=404)
+
         @app.get("/login", response_class=HTMLResponse)
         async def login_page():
             return HTMLResponse(self._login_html)

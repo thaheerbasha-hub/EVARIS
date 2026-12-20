@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>EVARIS Dashboard</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="icon" type="image/png" sizes="512x512" href="/assets/evaris_icon.png">
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
@@ -29,6 +31,8 @@
       padding: 12px 16px; border-bottom: 1px solid var(--border);
       background: rgba(7,9,15,0.95);
     }
+    .brand-wrap { display: flex; align-items: center; gap: 9px; }
+    .brand-img { width: 30px; height: 30px; flex-shrink: 0; }
     .logo { font-size: 15px; font-weight: 700; letter-spacing: 6px; }
     .logo em { color: var(--accent); font-style: normal; }
     .pill {
@@ -135,7 +139,10 @@
 <body>
   <div id="toast"></div>
   <header>
-    <div class="logo"><em>E</em>VARIS</div>
+    <div class="brand-wrap">
+      <img class="brand-img" src="/assets/evaris_icon.png" alt="EVARIS logo">
+      <div class="logo"><em>E</em>VARIS</div>
+    </div>
     <div class="pill" id="pill"><span class="dot"></span><span id="st">Connecting</span></div>
     <div class="enc-badge" id="enc">AES-GCM</div>
     <div class="spacer"></div>

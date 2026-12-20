@@ -30,7 +30,29 @@ def _get_api_key() -> str:
         return json.load(f)["gemini_api_key"]
     
 def _get_desktop() -> Path:
-    if _OS == "Linux":
+    if _OS == "Windows":
+        try:
+            import ctypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [("Data1", ctypes.c_uint32),
+                            ("Data2", ctypes.c_uint16),
+                            ("Data3", ctypes.c_uint16),
+                            ("Data4", ctypes.c_ubyte * 8)]
+
+            fid = _GUID(0xB4BFCC3A, 0xDB2C, 0x424C,
+                        (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9,
+                                             0x9A, 0x87, 0xC6, 0x41))
+            buf = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(
+                    ctypes.byref(fid), 0, None, ctypes.byref(buf)) == 0:
+                p = Path(buf.value)
+                ctypes.windll.ole32.CoTaskMemFree(buf)
+                if p.exists():
+                    return p
+        except Exception:
+            pass
+    elif _OS == "Linux":
         xdg = os.environ.get("XDG_DESKTOP_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
