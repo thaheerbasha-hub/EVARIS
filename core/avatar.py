@@ -296,6 +296,9 @@ class _VisionGLRenderer:
         self._det_id = 0
         self._n_verts = 0
         self._va = va
+        self._ulocs: dict[str, int] = {}
+        self._last_render_key = None
+        self._last_render_img: QImage | None = None
 
     def _compile_shader(self, src: str, stype: int) -> int:
         sid = gl.glCreateShader(stype)
@@ -397,6 +400,14 @@ class _VisionGLRenderer:
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_REPEAT)
                 gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)
 
+            self._ulocs = {
+                name: gl.glGetUniformLocation(prog, name)
+                for name in (
+                    "u_brow", "u_wide", "u_mouth", "u_blink", "u_glow",
+                    "u_gaze", "u_lip_c", "u_primary", "u_rot", "u_tex",
+                    "u_has_detail", "u_detail",
+                )
+            }
             ctx.doneCurrent()
             # Textures now reside inside OpenGL VRAM; drop the ~117 MB CPU copies
             # (CPU fallback reloads lazily from disk only if ever needed).
@@ -453,6 +464,9 @@ class _VisionGLRenderer:
         self._fbo_sz = (0, 0)
         self._ctx = None
         self._surf = None
+        self._ulocs = {}
+        self._last_render_key = None
+        self._last_render_img = None
         self._ready = False
 
     def render(self, bw: int, bh: int, rot: np.ndarray, brow: float, wide: float,
@@ -460,6 +474,16 @@ class _VisionGLRenderer:
                primary: QColor) -> QImage | None:
         if not self._ensure_init():
             return None
+        rkey = (
+            bw, bh,
+            round(float(rot[0, 0]), 3), round(float(rot[0, 2]), 3), round(float(rot[1, 0]), 3), round(float(rot[1, 1]), 3),
+            round(float(brow), 2), round(float(wide), 2), round(float(mouth), 3),
+            round(float(blink), 2), round(float(glow), 2),
+            round(float(gaze[0]), 2), round(float(gaze[1]), 2),
+            primary.rgb(),
+        )
+        if self._last_render_key == rkey and self._last_render_img is not None:
+            return self._last_render_img
         try:
             if not self._ctx.makeCurrent(self._surf):
                 return None
@@ -470,6 +494,8 @@ class _VisionGLRenderer:
                 self._msaa_fbo = QOpenGLFramebufferObject(bw, bh, msaa_fmt)
                 self._res_fbo = QOpenGLFramebufferObject(bw, bh)
                 self._fbo_sz = (bw, bh)
+                self._last_render_key = None
+                self._last_render_img = None
 
             self._msaa_fbo.bind()
             gl.glViewport(0, 0, bw, bh)
@@ -480,28 +506,28 @@ class _VisionGLRenderer:
             gl.glDisable(gl.GL_BLEND)
             gl.glDisable(gl.GL_CULL_FACE)
 
+            ul = self._ulocs
             gl.glUseProgram(self._prog)
-            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_brow"), float(brow))
-            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_wide"), float(wide))
-            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_mouth"), float(mouth))
-            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_blink"), float(blink))
-            gl.glUniform1f(gl.glGetUniformLocation(self._prog, "u_glow"), float(glow))
-            gl.glUniform2f(gl.glGetUniformLocation(self._prog, "u_gaze"), float(gaze[0]), float(gaze[1]))
+            gl.glUniform1f(ul["u_brow"], float(brow))
+            gl.glUniform1f(ul["u_wide"], float(wide))
+            gl.glUniform1f(ul["u_mouth"], float(mouth))
+            gl.glUniform1f(ul["u_blink"], float(blink))
+            gl.glUniform1f(ul["u_glow"], float(glow))
+            gl.glUniform2f(ul["u_gaze"], float(gaze[0]), float(gaze[1]))
             lc = self._va["lip_centre"]
-            gl.glUniform3f(gl.glGetUniformLocation(self._prog, "u_lip_c"), float(lc[0]), float(lc[1]), float(lc[2]))
-            gl.glUniform3f(gl.glGetUniformLocation(self._prog, "u_primary"),
-                           primary.redF(), primary.greenF(), primary.blueF())
-            gl.glUniformMatrix3fv(gl.glGetUniformLocation(self._prog, "u_rot"), 1, gl.GL_TRUE, rot)
+            gl.glUniform3f(ul["u_lip_c"], float(lc[0]), float(lc[1]), float(lc[2]))
+            gl.glUniform3f(ul["u_primary"], primary.redF(), primary.greenF(), primary.blueF())
+            gl.glUniformMatrix3fv(ul["u_rot"], 1, gl.GL_TRUE, rot)
 
             gl.glActiveTexture(gl.GL_TEXTURE0)
             gl.glBindTexture(gl.GL_TEXTURE_2D, self._tex_id)
-            gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_tex"), 0)
+            gl.glUniform1i(ul["u_tex"], 0)
 
-            gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_has_detail"), 1 if self._det_id else 0)
+            gl.glUniform1i(ul["u_has_detail"], 1 if self._det_id else 0)
             if self._det_id:
                 gl.glActiveTexture(gl.GL_TEXTURE1)
                 gl.glBindTexture(gl.GL_TEXTURE_2D, self._det_id)
-                gl.glUniform1i(gl.glGetUniformLocation(self._prog, "u_detail"), 1)
+                gl.glUniform1i(ul["u_detail"], 1)
 
             gl.glBindVertexArray(self._vao)
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, self._n_verts)
@@ -511,6 +537,8 @@ class _VisionGLRenderer:
             QOpenGLFramebufferObject.blitFramebuffer(self._res_fbo, self._msaa_fbo)
             qimg = self._res_fbo.toImage()
             self._ctx.doneCurrent()
+            self._last_render_key = rkey
+            self._last_render_img = qimg
             return qimg
         except Exception:
             self._failed = True
@@ -707,6 +735,7 @@ class HoloAvatar:
         self._lids = 1.0           # 1 = wide, 0 = shut; low while asleep
         self._brow_bias = 0.0      # concentration pulls the brows down
         self._glance = None        # (dx, dy, until_t) — a deliberate look
+        self._speech_tone = "neutral"
 
         # ── viseme ──────────────────────────────────────────────────────────
         # Loudness alone only answers "how far open", which is why an RMS-driven
@@ -743,6 +772,11 @@ class HoloAvatar:
             self._gl_vision = None
         self._vv = None
         self.SPAN = self._hologram_span
+
+    def set_speech_tone(self, tone: str) -> None:
+        """Apply spoken response tone ('happy', 'sad', 'surprised', 'confused', 'annoyed', 'neutral')."""
+        t = str(tone or "neutral").strip().lower()
+        self._speech_tone = t if t in ("neutral", "happy", "sad", "surprised", "confused", "annoyed") else "neutral"
 
     # ── animation ───────────────────────────────────────────────────────────
 
@@ -858,6 +892,14 @@ class HoloAvatar:
             dt, 0.055 if self._mouth > self._emph else 0.32)
         self._pitch -= self._emph * 0.028
         self._yaw += 0.018 * math.sin(t * 1.7) * self._emph
+        tone = self._speech_tone
+        if tone == "confused":
+            self._yaw += 0.075
+            self._pitch += 0.035
+        elif tone == "sad":
+            self._pitch -= 0.045
+        elif tone == "surprised":
+            self._pitch += 0.040
 
         # Loudness envelope, deliberately lazier than the mouth: brows track the
         # shape of a phrase, not individual syllables.
@@ -899,6 +941,22 @@ class HoloAvatar:
             self._bias_at = 0.0
             brow_bias = 0.10 if st == "LISTENING" else 0.0
             lid_tgt = 1.0
+
+        # Apply spoken response tone onto brows & eyelids
+        if tone == "happy":
+            brow_bias += 0.24
+            lid_tgt = min(1.12, lid_tgt + 0.05)
+        elif tone == "surprised":
+            brow_bias += 0.58
+            lid_tgt = min(1.18, lid_tgt + 0.12)
+        elif tone == "confused":
+            brow_bias += 0.34
+        elif tone == "sad":
+            brow_bias -= 0.22
+            lid_tgt = min(lid_tgt, 0.80)
+        elif tone == "annoyed":
+            brow_bias -= 0.42
+            lid_tgt = min(lid_tgt, 0.88)
 
         for i in (0, 1):
             self._gaze_bias[i] += (self._bias_tgt[i] - self._gaze_bias[i]) * 0.06
@@ -1527,19 +1585,28 @@ class HoloAvatar:
 
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setPen(Qt.PenStyle.NoPen)
+        set_brush = p.setBrush
+        draw_poly = p.drawPolygon
+        qpoly = QPolygonF
+        qpt = QPointF
         if self.vision:
             lut_skin, lut_slate = self._vision_luts(bg, primary)
             mats = (self._tri_mat[vis][order] == 1).tolist()
+            prev_key = None
             for q, sh, is_arm in zip(tris, shade, mats):
-                p.setBrush(lut_slate[sh] if is_arm else lut_skin[sh])
-                p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
-                                         QPointF(q[4], q[5])]))
+                key = (sh, is_arm)
+                if key != prev_key:
+                    set_brush(lut_slate[sh] if is_arm else lut_skin[sh])
+                    prev_key = key
+                draw_poly(qpoly([qpt(q[0], q[1]), qpt(q[2], q[3]), qpt(q[4], q[5])]))
         else:
             lut = self._lut(bg, primary)
+            prev_sh = -1
             for q, sh in zip(tris, shade):
-                p.setBrush(lut[sh])
-                p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
-                                         QPointF(q[4], q[5])]))
+                if sh != prev_sh:
+                    set_brush(lut[sh])
+                    prev_sh = sh
+                draw_poly(qpoly([qpt(q[0], q[1]), qpt(q[2], q[3]), qpt(q[4], q[5])]))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     def _paint_ears(self, p: QPainter, cx: float, cy: float, r: float,
@@ -1708,18 +1775,21 @@ class HoloAvatar:
         bounds = np.searchsorted(bucket[order], np.arange(_BUCKETS + 1))
 
         e0, e1 = self._e0[keep], self._e1[keep]
-        quad = np.stack([xs[e0], ys[e0], xs[e1], ys[e1]], axis=1).tolist()
-        lines = [QLineF(q[0], q[1], q[2], q[3]) for q in quad]
+        x0s = xs[e0].tolist()
+        y0s = ys[e0].tolist()
+        x1s = xs[e1].tolist()
+        y1s = ys[e1].tolist()
 
         light_bg = bg.lightnessF() > 0.5
         skin = (QColor(228, 232, 240) if light_bg else QColor(60, 68, 82)) if self.shaded else bg
         wire_col = QColor(148, 156, 172) if light_bg else QColor(168, 176, 194)
         p.setBrush(Qt.BrushStyle.NoBrush)
+        qlf = QLineF
         for b in range(_BUCKETS):
             lo, hi = int(bounds[b]), int(bounds[b + 1])
             if hi <= lo:
                 continue
-            seg = lines[lo:hi]
+            seg = [qlf(a, b_, c, d) for a, b_, c, d in zip(x0s[lo:hi], y0s[lo:hi], x1s[lo:hi], y1s[lo:hi])]
             a = 255.0 * min(1.0, (b + 0.5) / _BUCKETS)
             if self.shaded:
                 t_c = min(0.45, 0.08 + 0.30 * amp) if b >= _BUCKETS - 1 else 0.0

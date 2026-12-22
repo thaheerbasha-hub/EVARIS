@@ -44,17 +44,25 @@ def is_installed() -> bool:
 def is_ready() -> bool:
     """True if openwakeword is installed AND its model files are present on disk.
 
-    This is a cheap, DETERMINISTIC file-existence check. It deliberately does NOT
-    construct a Model to probe readiness — doing that is slow and, worse, can clash
-    with the detector's own Model when it's already running, which intermittently
-    returned False and made the UI flicker to 'not downloaded'. Never raises.
+    This is a cheap, DETERMINISTIC file-existence check via importlib metadata/spec —
+    it does NOT import openwakeword (which eagerly drags in sklearn/scipy/pandas and
+    ~100 MB RAM) and never constructs a Model. Never raises.
     """
-    if not is_installed():
-        return False
     try:
-        import openwakeword
-        models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
-        if not models_dir.is_dir():
+        import importlib.util
+        spec = importlib.util.find_spec("openwakeword")
+        if spec is None:
+            return False
+        pkg_dirs: list[Path] = []
+        if spec.submodule_search_locations:
+            pkg_dirs.extend(Path(p) for p in spec.submodule_search_locations)
+        elif spec.origin:
+            pkg_dirs.append(Path(spec.origin).resolve().parent)
+        models_dir = next(
+            (d / "resources" / "models" for d in pkg_dirs if (d / "resources" / "models").is_dir()),
+            None,
+        )
+        if models_dir is None:
             return False
         has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
                     or any(models_dir.glob(f"{WAKE_MODEL}*.tflite")))

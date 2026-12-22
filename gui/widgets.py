@@ -466,19 +466,22 @@ class FileDropZone(QWidget):
         self._dash_offset = 0.0
         self._anim_tmr = QTimer(self)
         self._anim_tmr.timeout.connect(self._animate)
-        self._anim_tmr.start(40)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self._canvas = _DropCanvas(self)
         layout.addWidget(self._canvas)
 
+    def _sync_anim_timer(self):
+        if (self._hovering or self._drag_over) and self.isVisible():
+            if not self._anim_tmr.isActive():
+                self._anim_tmr.start(40)
+        elif self._anim_tmr.isActive():
+            self._anim_tmr.stop()
+
     def _animate(self):
-        # The marching-ants dashed border is only meaningful while the user is
-        # hovering or dragging a file over the zone. When idle, skip the repaint
-        # entirely instead of redrawing the whole zone 25×/s forever — that idle
-        # repaint held the GIL and stole time from the audio/response threads.
         if not (self._hovering or self._drag_over):
+            self._anim_tmr.stop()
             return
         self._dash_offset = (self._dash_offset + 0.8) % 20
         self._canvas.update()
@@ -486,13 +489,18 @@ class FileDropZone(QWidget):
     def dragEnterEvent(self, e: QDragEnterEvent):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
-            self._drag_over = True; self._canvas.update()
+            self._drag_over = True
+            self._sync_anim_timer()
+            self._canvas.update()
 
     def dragLeaveEvent(self, e):
-        self._drag_over = False; self._canvas.update()
+        self._drag_over = False
+        self._sync_anim_timer()
+        self._canvas.update()
 
     def dropEvent(self, e: QDropEvent):
         self._drag_over = False
+        self._sync_anim_timer()
         urls = e.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
@@ -505,10 +513,20 @@ class FileDropZone(QWidget):
             self._browse()
 
     def enterEvent(self, e):
-        self._hovering = True; self._canvas.update()
+        self._hovering = True
+        self._sync_anim_timer()
+        self._canvas.update()
 
     def leaveEvent(self, e):
-        self._hovering = False; self._canvas.update()
+        self._hovering = False
+        self._sync_anim_timer()
+        self._canvas.update()
+
+    def hideEvent(self, e):
+        self._hovering = False
+        self._drag_over = False
+        self._anim_tmr.stop()
+        super().hideEvent(e)
 
     def current_file(self) -> str | None:
         return self._current_file

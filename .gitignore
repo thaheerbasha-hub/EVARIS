@@ -21,10 +21,13 @@ config/whatsapp_web/
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
+memory/long_term_vision.json
 memory/routines.json
 memory/tasks/
 memory/*.db
 memory/conversation_history.json
+memory/conversation_history_vision.json
+memory/avatar_memory.json
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
@@ -53,6 +56,8 @@ desktop.ini
 # ── Runtime output ────────────────────────────────────────────────────────────
 *.log
 *.dmp
+*.bak
+*.tmp
 logs/
 downloads/
 screenshots/

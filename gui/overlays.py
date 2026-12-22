@@ -300,8 +300,9 @@ class CustomizeOverlay(QWidget):
     model_switched = pyqtSignal(str)         # 'evaris' | 'vision' (fires live on switch)
     voice_switched = pyqtSignal(str)         # instant EVARIS voice update
     theme_changed = pyqtSignal(str)          # 'bright' | 'dark' (emitted on save)
-    hud_toggle_changed = pyqtSignal(bool)   # floating HUD on/off, applied instantly
-    live_screen_changed = pyqtSignal(bool)  # continuous live screen perception on/off
+    hud_toggle_changed = pyqtSignal(bool)    # floating HUD pill on/off, applied instantly
+    avatar_toggle_changed = pyqtSignal(bool) # floating avatar on/off, applied instantly
+    live_screen_changed = pyqtSignal(bool)   # continuous live screen perception on/off
     _OW, _OH = 440, 704
 
     def __init__(self, assistant_name="EVARIS", user_name="",
@@ -579,10 +580,25 @@ class CustomizeOverlay(QWidget):
         self._hex_input.textEdited.connect(self._on_hex_edited)
         cl.addWidget(self._hex_input)
 
-        # ── Floating HUD toggle — applied instantly, not on Apply ─────────
+        # ── Floating Avatar & Floating HUD toggles — applied instantly ────
+        cl.addSpacing(2)
+        fa_hdr = QHBoxLayout()
+        fa_hdr.addWidget(_lbl("FLOATING AVATAR  ·  chibi buddy while minimised", 8,
+                              color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        fa_hdr.addStretch()
+        self._avatar_on = bool(_read_full_config().get("floating_avatar_enabled", True))
+        self._avatar_toggle_btn = QPushButton()
+        self._avatar_toggle_btn.setFixedSize(58, 22)
+        self._avatar_toggle_btn.setFont(hud_font(7.5, QFont.Weight.Bold))
+        self._avatar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._avatar_toggle_btn.clicked.connect(lambda _=False: self._toggle_avatar())
+        fa_hdr.addWidget(self._avatar_toggle_btn)
+        cl.addLayout(fa_hdr)
+        self._refresh_avatar_toggle_btn()
+
         cl.addSpacing(2)
         fh_hdr = QHBoxLayout()
-        fh_hdr.addWidget(_lbl("FLOATING HUD  ·  always-on-top pill, works while minimised", 8,
+        fh_hdr.addWidget(_lbl("FLOATING HUD  ·  always-on-top pill while minimised", 8,
                               color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
         fh_hdr.addStretch()
         self._hud_on = bool(_read_full_config().get("floating_hud_enabled", True))
@@ -820,6 +836,35 @@ class CustomizeOverlay(QWidget):
                         QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
                     """)
 
+    def _toggle_avatar(self):
+        """Flip the floating avatar and persist it immediately."""
+        self._avatar_on = not self._avatar_on
+        self._refresh_avatar_toggle_btn()
+        try:
+            from memory.config_manager import update_config
+            update_config(floating_avatar_enabled=self._avatar_on)
+        except Exception:
+            pass
+        self.avatar_toggle_changed.emit(self._avatar_on)
+
+    def _style_toggle_btn(self, b: QPushButton, active: bool):
+        if active:
+            b.setText("●  ON")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                    border: 1px solid {C.PRI_BD}; border-radius: 11px; }}
+            """)
+        else:
+            b.setText("○  OFF")
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 11px; }}
+                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            """)
+
+    def _refresh_avatar_toggle_btn(self):
+        self._style_toggle_btn(self._avatar_toggle_btn, self._avatar_on)
+
     def _toggle_hud(self):
         """Flip the floating pill and persist it immediately — like the other
         quick toggles, this never waits for APPLY CHANGES."""
@@ -833,20 +878,7 @@ class CustomizeOverlay(QWidget):
         self.hud_toggle_changed.emit(self._hud_on)
 
     def _refresh_hud_toggle_btn(self):
-        b = self._hud_toggle_btn
-        if self._hud_on:
-            b.setText("●  ON")
-            b.setStyleSheet(f"""
-                QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                    border: 1px solid {C.PRI_BD}; border-radius: 11px; }}
-            """)
-        else:
-            b.setText("○  OFF")
-            b.setStyleSheet(f"""
-                QPushButton {{ background: {C.SURFACE_SOFT}; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 11px; }}
-                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
-            """)
+        self._style_toggle_btn(self._hud_toggle_btn, self._hud_on)
 
     def _toggle_live_screen(self):
         """Flip continuous live screen perception immediately."""
@@ -1589,9 +1621,11 @@ class MemoryOverlay(_HudOverlay):
         before = self.geometry()
         self._clear_layout()
 
-        from memory.memory_manager import all_entries_for_ui
+        from memory.memory_manager import all_entries_for_ui, get_active_persona_tag, get_memory_path
 
-        hdr = QLabel("🧠  WHAT EVARIS REMEMBERS")
+        persona_tag = get_active_persona_tag().upper()
+        mem_file = get_memory_path().name
+        hdr = QLabel(f"🧠  WHAT {persona_tag} REMEMBERS")
         hdr.setFont(hud_font(12, QFont.Weight.Bold))
         hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         self._lay.addWidget(hdr)
@@ -1604,7 +1638,7 @@ class MemoryOverlay(_HudOverlay):
 
         cap = QLabel(f"{len(rows)} stored facts — newest first. "
                      f"Nothing here is sent anywhere; it lives in "
-                     f"memory/long_term.json on this machine.")
+                     f"memory/{mem_file} on this machine.")
         cap.setWordWrap(True)
         cap.setFont(hud_font(7))
         cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")

@@ -83,6 +83,8 @@ from gui.overlays import (
     RemoteKeyOverlay,
     SetupOverlay,
 )
+from gui.floating_hud import FloatingAvatar, FloatingHUDPill, FloatingHUD
+from core.avatar_behavior import behavior_hub
 from gui.providers_panel import (
     ProvidersOverlay,
 )
@@ -119,6 +121,7 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
+    _reaction_sig   = pyqtSignal(str, str)   # (model, speech_text) — companion reaction
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -467,6 +470,9 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._reaction_sig.connect(self._on_companion_reaction)
+        behavior_hub.bind_window(self)
+        behavior_hub.set_speech_callback(lambda m, txt: self._reaction_sig.emit(m, txt))
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -482,11 +488,16 @@ class MainWindow(QMainWindow):
         if not self._ready:
             self._show_setup()
 
-        # Floating system-level HUD pill — an always-on-top face that survives
-        # minimising the main window; every action in it routes back here.
+        # Floating system-level widgets — independent always-on-top avatar & pill
+        # that survive minimising the main window; every action routes back here.
+        self._floating_avatar = self._build_floating_avatar()
         self._floating_hud = self._build_floating_hud()
         self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_act_show = None
+        self._tray_act_quit = None
         self._init_tray_icon()
+        self._sync_active_identity_ui(_m0)
+        behavior_hub.on_app_opened()
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
         sc_mute.activated.connect(self._toggle_mute)
@@ -913,11 +924,13 @@ class MainWindow(QMainWindow):
             menu = QMenu(self)
             act_show = menu.addAction("Show EVARIS")
             act_show.triggered.connect(self._restore_from_tray)
+            self._tray_act_show = act_show
             act_mute = menu.addAction("Toggle Mute")
             act_mute.triggered.connect(self._toggle_mute)
             menu.addSeparator()
             act_quit = menu.addAction("Quit EVARIS")
             act_quit.triggered.connect(self.close)
+            self._tray_act_quit = act_quit
             tray.setContextMenu(menu)
             tray.activated.connect(self._on_tray_activated)
             tray.show()
@@ -1204,27 +1217,73 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def closeEvent(self, event):
-        """Closing the main window takes the floating pill with it — without
-        that it would linger on the desktop with the app's engine gone.
-        Minimising does NOT close it; the pill is the face of EVARIS while
+        """Closing the main window takes the floating widgets with it — without
+        that they would linger on the desktop with the app's engine gone.
+        Minimising does NOT close them; they are the face of EVARIS while
         the main window is out of the way."""
-        fh = getattr(self, "_floating_hud", None)
-        if fh is not None:
-            fh.hide()
+        for attr in ("_floating_avatar", "_floating_hud"):
+            fw = getattr(self, attr, None)
+            if fw is not None:
+                fw.hide()
         tray = getattr(self, "_tray_icon", None)
         if tray is not None:
             tray.hide()
+        try:
+            behavior_hub._memory.flush()
+        except Exception:
+            pass
         super().closeEvent(event)
 
     def changeEvent(self, event):
-        """The pill is the assistant's face while the main window is
-        minimised, and nothing else: it surfaces on minimise and retreats
-        the moment the window is visible again — whether the user restored
-        it, pressed the logo on the pill, or Alt+Tabbed back."""
+        """Show the enabled floating widgets while the main window is minimized,
+        and hide them cleanly as soon as EVARIS is restored."""
         if event.type() == QEvent.Type.WindowStateChange:
-            fh = getattr(self, "_floating_hud", None)
-            if fh is not None:
-                fh.setVisible(bool(self.windowState() & Qt.WindowState.WindowMinimized))
+            minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized) or self.isMinimized()
+            cur_state = getattr(self.hud, "state", "IDLE")
+            cur_mic = not self._muted
+            for attr in ("_floating_avatar", "_floating_hud"):
+                fw = getattr(self, attr, None)
+                if fw is None:
+                    continue
+                if minimized:
+                    fw.set_state(cur_state)
+                    fw.set_mic(cur_mic)
+                    fw.show()
+                    fw.raise_()
+                else:
+                    fw.hide()
+            try:
+                if minimized:
+                    behavior_hub.on_window_minimized()
+                else:
+                    behavior_hub.on_window_restored()
+            except Exception:
+                pass
+            # Pause hidden main-window polling timers while minimized, and wake immediately on restore.
+            try:
+                _metrics.set_paused(minimized)
+            except Exception:
+                pass
+            for tmr_attr, ms, refresh_attr in (
+                ("_clock_tmr", 1000, "_tick_clock"),
+                ("_metric_tmr", 2000, "_update_metrics"),
+                ("_tasks_tmr", 2000, "_refresh_tasks"),
+            ):
+                tmr = getattr(self, tmr_attr, None)
+                if tmr is not None:
+                    if minimized:
+                        tmr.stop()
+                    else:
+                        if not tmr.isActive():
+                            tmr.start(ms)
+                        fn = getattr(self, refresh_attr, None)
+                        if fn is not None:
+                            fn()
+            try:
+                self.hud._step_t = time.time()
+                self.hud._sync_timer_interval()
+            except Exception:
+                pass
         super().changeEvent(event)
 
     def resizeEvent(self, event):
@@ -1825,7 +1884,10 @@ class MainWindow(QMainWindow):
                 self._wake_state()
             except Exception:
                 pass
-            self._wake_btns_sig.emit()
+            try:
+                self._wake_btns_sig.emit()
+            except RuntimeError:
+                pass
         threading.Thread(target=work, daemon=True, name="wake-state-warm").start()
 
     def _toggle_drawer(self, checked: bool):
@@ -2122,6 +2184,11 @@ class MainWindow(QMainWindow):
         if finished:
             fin = C.GREEN if status == "done" else (C.RED if status == "failed" else C.ACC2)
             strip.append(f'<span style="color:{fin};"><b>● {e(status.upper())}</b></span>')
+            if status == "done":
+                try:
+                    behavior_hub.on_task_completed(str(job.get("request", "")))
+                except Exception:
+                    pass
 
         parts = [f'<div style="color:{C.TEXT}; font-family:{DISPLAY_CSS};">',
                  f'<div style="color:{C.TEXT_DIM};">{"  ".join(strip)}'
@@ -2899,29 +2966,67 @@ class MainWindow(QMainWindow):
         ov.model_switched.connect(self._on_model_switched)
         ov.voice_switched.connect(self._on_evaris_voice_live)
         ov.hud_toggle_changed.connect(self._set_floating_hud_enabled)
+        ov.avatar_toggle_changed.connect(self._set_floating_avatar_enabled)
         ov.live_screen_changed.connect(self._set_live_screen_enabled)
         ov.show()
         ov.raise_()
         self._customize_overlay = ov
 
+    def _sync_active_identity_ui(self, model: str) -> None:
+        """Synchronize title bar, header, input prompt, HUD, floating widgets,
+        tray, and log identity cleanly with the active AI ('evaris' | 'vision')."""
+        m = "vision" if str(model or "").strip().lower() == "vision" else "evaris"
+        is_vision = (m == "vision")
+        label = "Vision" if is_vision else self._assistant_name
+        display = "VISION" if is_vision else self._assistant_name.upper()
+
+        self.setWindowTitle(display if display == APP_VERSION else f"{display} — {APP_VERSION}")
+        if hasattr(self, "_title_lbl"):
+            self._title_lbl.setText(display)
+            self._title_lbl.setToolTip(self._subtitle(display))
+        if hasattr(self, "_input"):
+            self._input.setPlaceholderText(f"Type a command or question for {label}…")
+        if hasattr(self, "_log"):
+            self._log._ai_name_lc = "vision" if is_vision else self._assistant_name.lower()
+        try:
+            self.hud.set_assistant_model(m)
+            self.hud._assistant_name = display
+        except Exception:
+            pass
+        if getattr(self, "_floating_avatar", None) is not None:
+            self._floating_avatar.set_assistant_model(m)
+        if getattr(self, "_floating_hud", None) is not None:
+            self._floating_hud.set_assistant_model(m)
+        if getattr(self, "_tray_icon", None) is not None:
+            self._tray_icon.setToolTip(f"{label} — {APP_VERSION}")
+        if getattr(self, "_tray_act_show", None) is not None:
+            self._tray_act_show.setText(f"Show {label}")
+        if getattr(self, "_tray_act_quit", None) is not None:
+            self._tray_act_quit.setText(f"Quit {label}")
+        mem_ov = getattr(self, "_memory_overlay", None)
+        if mem_ov is not None and mem_ov.isVisible():
+            try:
+                mem_ov._rebuild()
+            except Exception:
+                pass
+
     def _on_model_switched(self, model: str):
-        """Immediately swap character face and route audio to the model's voice."""
+        """Immediately swap character face, full UI identity, and route audio to the model's voice."""
         from memory.config_manager import (
             get_active_voice, save_assistant_model, save_hud_style,
         )
         m = "vision" if str(model or "").strip().lower() == "vision" else "evaris"
         save_assistant_model(m)
         save_hud_style("face")
+        self._sync_active_identity_ui(m)
         try:
-            self.hud.set_assistant_model(m)
-            self.hud._assistant_name = "VISION" if m == "vision" else self._assistant_name.upper()
+            behavior_hub.set_active_model(m, announce=True)
         except Exception:
             pass
-        self._log._ai_name_lc = "vision" if m == "vision" else self._assistant_name.lower()
         self._refresh_hud_btn()
         self._refresh_identity_rows()
-        label = "Vision (3D face)" if m == "vision" else "EVARIS (Hologram face)"
-        self._log.append_log(f"SYS: Model set — {label} · Voice: {get_active_voice()}")
+        label = "Vision (3D face)" if m == "vision" else f"{self._assistant_name} (Hologram face)"
+        self._log.append_log(f"SYS: Identity switched — {label} · Voice: {get_active_voice()}")
         if self.on_voice_change:
             self.on_voice_change()
 
@@ -3029,8 +3134,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "hud"):
             self.hud._grid_key = None
             self.hud.update()
-        if getattr(self, "_floating_hud", None):
-            self._floating_hud.refresh_theme()
+        for attr in ("_floating_avatar", "_floating_hud"):
+            fw = getattr(self, attr, None)
+            if fw is not None:
+                fw.refresh_theme()
         self._update_autostart_btn(self._check_autostart())
         try:
             from memory.config_manager import get_brief_enabled as _gbe
@@ -3054,17 +3161,12 @@ class MainWindow(QMainWindow):
                            voice: str = ""):
         """Update all name/theme-dependent UI elements and persist to config."""
         self._assistant_name = name.strip() or "EVARIS"
-        display = self._assistant_name.upper()
-        self.setWindowTitle(display if display == APP_VERSION else f"{display} — {APP_VERSION}")
-        self._title_lbl.setText(display)
-        self._title_lbl.setToolTip(self._subtitle(display))
         try:
             from memory.config_manager import get_assistant_model as _gam
             _m0 = _gam()
         except Exception:
             _m0 = "evaris"
-        self._log._ai_name_lc = "vision" if _m0 == "vision" else self._assistant_name.lower()
-        self.hud._assistant_name = "VISION" if _m0 == "vision" else display
+        self._sync_active_identity_ui(_m0)
 
         color_changed = False
         if ui_color:
@@ -3291,43 +3393,67 @@ class MainWindow(QMainWindow):
 
     # ── Floating system-level HUD ────────────────────────────────────────
 
+    def _build_floating_avatar(self):
+        """Build the independent floating chibi avatar widget if enabled."""
+        try:
+            if not _read_full_config().get("floating_avatar_enabled", True):
+                return None
+            av = FloatingAvatar(self, show_now=False)
+            av.set_state(getattr(self.hud, "state", "IDLE"))
+            av.set_mic(not self._muted)
+            return av
+        except Exception:
+            return None
+
     def _build_floating_hud(self):
-        """The centre-screen pill. A config flag can switch it off; a failure
-        to build it must never take the main window down with it.
+        """The independent centre-screen glass pill. A config flag can switch it off;
+        a failure to build it must never take the main window down with it.
 
         It stays hidden until the main window is minimised — see changeEvent.
         """
         try:
-            from gui.floating_hud import FloatingHUD
             if not _read_full_config().get("floating_hud_enabled", True):
                 return None
-            hud = FloatingHUD(self, show_now=False)
+            hud = FloatingHUDPill(self, show_now=False)
             hud.set_state(getattr(self.hud, "state", "IDLE"))
             hud.set_mic(not self._muted)
             return hud
         except Exception:
             return None
 
-    def _set_floating_hud_enabled(self, enabled: bool):
-        """Instant toggle from the Customise tab — no restart needed.
-
-        Enabling it builds the pill but leaves it hidden unless the main
-        window is minimised right now; from there on, changeEvent owns its
-        visibility."""
-        fh = getattr(self, "_floating_hud", None)
+    def _toggle_floating_widget(self, attr: str, builder, enabled: bool, label: str):
+        fw = getattr(self, attr, None)
         if enabled:
-            if fh is None:
-                self._floating_hud = self._build_floating_hud()
-                fh = self._floating_hud
-            if fh is not None:
-                minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized)
-                fh.setVisible(minimized)
-            self._log.append_log("SYS: Floating HUD enabled.")
+            if fw is None:
+                fw = builder()
+                setattr(self, attr, fw)
+            if fw is not None:
+                minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized) or self.isMinimized()
+                fw.set_state(getattr(self.hud, "state", "IDLE"))
+                fw.set_mic(not self._muted)
+                fw.setVisible(minimized)
+                if minimized:
+                    fw.raise_()
+            self._log.append_log(f"SYS: {label} enabled.")
         else:
-            if fh is not None:
-                fh.hide()
-            self._floating_hud = None
-            self._log.append_log("SYS: Floating HUD disabled.")
+            if fw is not None:
+                fw.hide()
+                if attr == "_floating_avatar":
+                    try:
+                        behavior_hub.set_level_callback(None)
+                        behavior_hub.set_viseme_callback(None)
+                    except Exception:
+                        pass
+            setattr(self, attr, None)
+            self._log.append_log(f"SYS: {label} disabled.")
+
+    def _set_floating_hud_enabled(self, enabled: bool):
+        """Instant toggle for the glass Floating HUD pill — no restart needed."""
+        self._toggle_floating_widget("_floating_hud", self._build_floating_hud, bool(enabled), "Floating HUD")
+
+    def _set_floating_avatar_enabled(self, enabled: bool):
+        """Instant toggle for the Floating Avatar — no restart needed."""
+        self._toggle_floating_widget("_floating_avatar", self._build_floating_avatar, bool(enabled), "Floating Avatar")
 
     def _set_live_screen_enabled(self, enabled: bool):
         """Instant toggle for continuous adaptive live screen perception."""
@@ -3353,15 +3479,25 @@ class MainWindow(QMainWindow):
             return
         self._muted = muted
         self.hud.muted = muted
-        if getattr(self, "_floating_hud", None):
-            self._floating_hud.set_mic(not muted)
+        for attr in ("_floating_avatar", "_floating_hud"):
+            fw = getattr(self, attr, None)
+            if fw is not None:
+                fw.set_mic(not muted)
         self._style_mute_btn()
         if muted:
             self._apply_state("MUTED")
             self._log.append_log("SYS: Microphone muted." + (f" {note}" if note else ""))
+            try:
+                behavior_hub.on_mic_muted()
+            except Exception:
+                pass
         else:
             self._apply_state("LISTENING")
             self._log.append_log("SYS: Microphone active." + (f" {note}" if note else ""))
+            try:
+                behavior_hub.on_voice_started()
+            except Exception:
+                pass
 
     def _style_mute_btn(self):
         if self._muted:
@@ -3380,13 +3516,30 @@ class MainWindow(QMainWindow):
         if self.on_text_command:
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
+    def _on_companion_reaction(self, _model: str, _text: str):
+        try:
+            if hasattr(self, "hud") and not self.isMinimized():
+                self.hud.update()
+        except Exception:
+            pass
+
     def _apply_state(self, state: str):
+        prev = getattr(self.hud, "state", "")
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
+        if hasattr(self.hud, "_sync_timer_interval"):
+            self.hud._sync_timer_interval()
+        if prev in ("INITIALISING", "SLEEPING") and state == "LISTENING":
+            try:
+                behavior_hub.on_voice_started()
+            except Exception:
+                pass
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
-        if getattr(self, "_floating_hud", None):
-            self._floating_hud.set_state(state)
+        for attr in ("_floating_avatar", "_floating_hud"):
+            fw = getattr(self, attr, None)
+            if fw is not None:
+                fw.set_state(state)
 
     def _check_config(self) -> bool:
         d = _read_full_config()

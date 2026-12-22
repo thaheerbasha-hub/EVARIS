@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from datetime import datetime
 from threading import Lock
@@ -14,11 +15,31 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
+VISION_MEMORY_PATH = BASE_DIR / "memory" / "long_term_vision.json"
 CONVERSATION_HISTORY_PATH = BASE_DIR / "memory" / "conversation_history.json"
+VISION_HISTORY_PATH = BASE_DIR / "memory" / "conversation_history_vision.json"
 CONVERSATION_MAX_TURNS = 200
 CONVERSATION_MAX_CHARS = 64_000
 _lock            = Lock()
 MAX_VALUE_LENGTH = 380
+
+
+def _resolve_persona(persona: str | None = None) -> str:
+    if persona is not None and str(persona).strip():
+        return "vision" if str(persona).strip().lower() == "vision" else "evaris"
+    try:
+        from memory.config_manager import get_assistant_model
+        return "vision" if get_assistant_model() == "vision" else "evaris"
+    except Exception:
+        return "evaris"
+
+
+def get_memory_path(persona: str | None = None) -> Path:
+    return VISION_MEMORY_PATH if _resolve_persona(persona) == "vision" else MEMORY_PATH
+
+
+def get_history_path(persona: str | None = None) -> Path:
+    return VISION_HISTORY_PATH if _resolve_persona(persona) == "vision" else CONVERSATION_HISTORY_PATH
 
 # ── Why there are two very different numbers here ────────────────────────────
 #
@@ -57,12 +78,13 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
-def load_memory() -> dict:
-    if not MEMORY_PATH.exists():
+def load_memory(persona: str | None = None) -> dict:
+    path = get_memory_path(persona)
+    if not path.exists():
         return _empty_memory()
     with _lock:
         try:
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 base = _empty_memory()
                 for key in base:
@@ -77,7 +99,7 @@ def load_memory() -> dict:
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
     for cat, items in memory.items():
-        if not isinstance(items, dict):
+        if not isinstance(items, dict) or str(cat).startswith("_"):
             continue
         for key, entry in items.items():
             if isinstance(entry, dict) and "value" in entry:
@@ -118,16 +140,19 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
     return memory
 
-def save_memory(memory: dict) -> None:
+def save_memory(memory: dict, persona: str | None = None) -> None:
     if not isinstance(memory, dict):
         return
+    path = get_memory_path(persona)
     memory = _trim_to_limit(memory)
-    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
-        MEMORY_PATH.write_text(
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
             json.dumps(memory, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        os.replace(tmp, path)
 
 
 def _truncate_value(val: str) -> str:
@@ -159,12 +184,12 @@ def _recursive_update(target: dict, updates: dict) -> bool:
     return changed
 
 
-def update_memory(memory_update: dict) -> dict:
+def update_memory(memory_update: dict, persona: str | None = None) -> dict:
     if not isinstance(memory_update, dict) or not memory_update:
-        return load_memory()
-    memory = load_memory()
+        return load_memory(persona)
+    memory = load_memory(persona)
     if _recursive_update(memory, memory_update):
-        save_memory(memory)
+        save_memory(memory, persona)
         print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
     return memory
 
@@ -350,18 +375,18 @@ def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
     return score
 
 
-def search_memory(query: str, limit: int = 8) -> str:
+def search_memory(query: str, limit: int = 8, persona: str | None = None) -> str:
     """Find stored facts matching `query`. Backs the recall_memory tool.
 
     An empty query is treated as "show me everything you know", capped - the
     model asks that when the user says "what do you remember about me?"."""
-    memory = load_memory()
+    memory = load_memory(persona)
     words  = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
 
     rows: list[tuple[int, str, str, str]] = []
     for cat, items in memory.items():
-        if not isinstance(items, dict):
-            continue                     # skip 'sessions', which is a list
+        if not isinstance(items, dict) or str(cat).startswith("_"):
+            continue                     # skip 'sessions' & internal keys
         for key, entry in items.items():
             val = _entry_value(entry)
             if not val:
@@ -383,13 +408,13 @@ def search_memory(query: str, limit: int = 8) -> str:
     return head + "\n" + "\n".join(lines) + more
 
 
-def all_entries_for_ui() -> list[dict]:
-    """Flat list for the memory panel: what EVARIS knows, and when it learned it.
+def all_entries_for_ui(persona: str | None = None) -> list[dict]:
+    """Flat list for the memory panel: what the active AI knows, and when it learned it.
     Sorted newest first so the panel opens on what changed most recently."""
-    memory = load_memory()
+    memory = load_memory(persona)
     rows = []
     for cat, items in memory.items():
-        if not isinstance(items, dict):
+        if not isinstance(items, dict) or str(cat).startswith("_"):
             continue
         for key, entry in items.items():
             val = _entry_value(entry)
@@ -412,13 +437,13 @@ def remember(key: str, value: str, category: str = "notes") -> str:
     return f"Remembered: {category}/{key} = {value}"
 
 
-def forget(key: str, category: str = "notes") -> str:
-    memory = load_memory()
+def forget(key: str, category: str = "notes", persona: str | None = None) -> str:
+    memory = load_memory(persona)
     cat    = memory.get(category, {})
     if key in cat:
         del cat[key]
         memory[category] = cat
-        save_memory(memory)
+        save_memory(memory, persona)
         return f"Forgotten: {category}/{key}"
     return f"Not found: {category}/{key}"
 
@@ -477,11 +502,12 @@ def format_speaker_line(speaker: str, text: str, *,
     return tag, (f"{tag}: {clean}" if clean else f"{tag}:")
 
 
-def _load_history_unlocked() -> list[dict]:
-    if not CONVERSATION_HISTORY_PATH.exists():
+def _load_history_unlocked(persona: str | None = None) -> list[dict]:
+    path = get_history_path(persona)
+    if not path.exists():
         return []
     try:
-        raw = json.loads(CONVERSATION_HISTORY_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, list):
             return [
                 e for e in raw
@@ -494,11 +520,12 @@ def _load_history_unlocked() -> list[dict]:
 
 def log_conversation_turn(speaker: str, text: str, *,
                           persona: str | None = None) -> str:
-    """Append one speaker-tagged turn ('User:', 'EVARIS:', or 'Vision:') to the
-    single shared unbroken conversation history file and return the formatted line."""
+    """Append one speaker-tagged turn to the active persona's own
+    independent conversation history file and return the formatted line."""
     clean = str(text or "").strip()
     if not clean:
         return ""
+    path = get_history_path(persona)
     tag, line = format_speaker_line(speaker, clean, persona=persona)
     entry = {
         "speaker": tag,
@@ -506,7 +533,7 @@ def log_conversation_turn(speaker: str, text: str, *,
         "ts":      datetime.now().isoformat(timespec="seconds"),
     }
     with _lock:
-        hist = _load_history_unlocked()
+        hist = _load_history_unlocked(persona)
         # Avoid back-to-back duplicate append of identical consecutive lines
         if hist and hist[-1].get("speaker") == tag and hist[-1].get("text") == clean:
             return line
@@ -521,8 +548,8 @@ def log_conversation_turn(speaker: str, text: str, *,
                 break
         if cut:
             hist = hist[cut:]
-        CONVERSATION_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONVERSATION_HISTORY_PATH.write_text(
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
             json.dumps(hist, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
@@ -530,10 +557,11 @@ def log_conversation_turn(speaker: str, text: str, *,
 
 
 def load_conversation_history(max_turns: int = 24,
-                              max_chars: int = 16_000) -> list[dict]:
-    """Return recent shared conversation turns across all personas."""
+                              max_chars: int = 16_000,
+                              persona: str | None = None) -> list[dict]:
+    """Return recent conversation turns for the specified persona."""
     with _lock:
-        hist = _load_history_unlocked()
+        hist = _load_history_unlocked(persona)
     if not hist:
         return []
     tail = hist[-max(1, max_turns):]
@@ -547,11 +575,12 @@ def load_conversation_history(max_turns: int = 24,
 
 
 def format_conversation_history(max_turns: int = 24,
-                                max_chars: int = 16_000) -> list[str]:
-    """Return `[f"{speaker}: {text}", ...]` from the unbroken shared history."""
+                                max_chars: int = 16_000,
+                                persona: str | None = None) -> list[str]:
+    """Return `[f"{speaker}: {text}", ...]` from that persona's own history."""
     return [
         f"{e['speaker']}: {e['text']}"
-        for e in load_conversation_history(max_turns=max_turns, max_chars=max_chars)
+        for e in load_conversation_history(max_turns=max_turns, max_chars=max_chars, persona=persona)
     ]
 
 
@@ -562,11 +591,11 @@ _SESSION_MAX = 3   # safety cap — in practice 0-1 entries after pop
 
 def save_session_summary(summary: str, language: str = "",
                          persona: str | None = None) -> None:
-    """Append a 1-2 sentence session summary to long_term.json['sessions']."""
+    """Append a 1-2 sentence session summary to the active persona's memory['sessions']."""
     summary = (summary or "").strip()
     if not summary:
         return
-    memory   = load_memory()
+    memory   = load_memory(persona)
     sessions = memory.get("sessions", [])
     if not isinstance(sessions, list):
         sessions = []
@@ -579,31 +608,27 @@ def save_session_summary(summary: str, language: str = "",
         entry["language"] = language
     sessions.append(entry)
     memory["sessions"] = sessions[-_SESSION_MAX:]
-    with _lock:
-        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+    save_memory(memory, persona)
     print(f"[Memory] 📝 Session saved ({entry['date']}): {summary[:60]}…")
 
 
-def pop_last_session() -> dict | None:
+def pop_last_session(persona: str | None = None) -> dict | None:
     """
-    Return AND remove the most recent session entry.
+    Return AND remove the most recent session entry for the active persona.
     Calling this consumes the entry so it is never repeated in future briefings.
     """
+    path = get_memory_path(persona)
     with _lock:
-        if not MEMORY_PATH.exists():
+        if not path.exists():
             return None
         try:
-            memory   = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            memory   = json.loads(path.read_text(encoding="utf-8"))
             sessions = memory.get("sessions", [])
             if not isinstance(sessions, list) or not sessions:
                 return None
             entry = sessions.pop()          # remove the last entry
             memory["sessions"] = sessions
-            MEMORY_PATH.write_text(
+            path.write_text(
                 json.dumps(memory, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )

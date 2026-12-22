@@ -629,6 +629,11 @@ class PipelineEngine:
         text = _speakable(text)
         if not text.strip():
             return
+        try:
+            from core.avatar_behavior import behavior_hub
+            behavior_hub.on_speech_text(text)
+        except Exception:
+            pass
         from . import audio as _a
 
         t0 = time.monotonic()

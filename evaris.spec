@@ -13,6 +13,12 @@ datas = [
     (str(ROOT / "core" / "prompt_vision.txt"), "core"),
     (str(ROOT / "core" / "face_model.obj"), "core"),
     (str(ROOT / "dashboard" / "static"), "dashboard/static"),
+    # New logo and avatar assets
+    (str(ROOT / "assets" / "evaris_logo_new_transparent.png"), "assets"),
+    (str(ROOT / "assets" / "evaris_logo_full.png"), "assets"),
+    # Floating avatars
+    (str(ROOT / "assets" / "evaris_floating_avatar.png"), "assets"),
+    (str(ROOT / "assets" / "vision_floating_avatar.png"), "assets"),
 ]
 for optional in (
     ROOT / "core" / "vision_bust.npz",

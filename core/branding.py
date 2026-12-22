@@ -43,6 +43,10 @@ def logo_path(kind: str = "ui") -> Optional[Path]:
       - 'ico'         : multi-res Windows ICO (config/evaris.ico or assets/evaris.ico)
     """
     k = str(kind or "ui").strip().lower()
+    if k in ("vision_floating_avatar", "vision_chibi"):
+        return find_asset("assets", "vision_floating_avatar.png")
+    if k in ("floating_avatar", "floating", "chibi"):
+        return find_asset("assets", "evaris_floating_avatar.png")
     if k == "full":
         return find_asset("assets", "evaris_logo_full.png") or find_asset("assets", "evaris_logo.png")
     if k == "transparent":

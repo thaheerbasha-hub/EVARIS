@@ -38,6 +38,7 @@ from gui.theme import (
 )
 
 from gui.style import blend, chamfer, px_font, with_alpha
+from core.avatar_behavior import behavior_hub
 
 try:
     from gui.reactor import Reactor3D
@@ -51,6 +52,8 @@ class HudCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumSize(300, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self._last_glance_t = 0.0
 
         self.muted    = False
         self.speaking = False
@@ -125,9 +128,53 @@ class HudCanvas(QWidget):
         self._base_scale = 1.0    # slow "breathing" target; amp is added per-frame
         self._base_halo  = 55.0
 
+        # Pre-cached fonts & static 45-bar waveform envelopes (reused every paintEvent)
+        self._font_state = px_font(13, QFont.Weight.Bold, spacing=4.2)
+        self._font_bubble = px_font(11.0, QFont.Weight.Medium)
+        _N = 45
+        _mid = (_N - 1) / 2.0
+        self._wave_env = [
+            (
+                (max(0.0, 1.0 - (abs(i - _mid) / max(1.0, _mid))) ** 0.85) ** 1.3,
+                max(0.0, 1.0 - (abs(i - _mid) / max(1.0, _mid))) ** 0.85,
+                (max(0.0, min(1.0, 1.0 - (abs(i - _mid) / max(1.0, _mid)) * 1.45)) ** 1.3),
+            )
+            for i in range(_N)
+        ]
+
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
-        self._tmr.start(16)
+        self._tmr_ms = 45
+        self._tmr.start(45)
+
+    def _sync_timer_interval(self) -> None:
+        """Adapt timer cadence to screen visibility and speech/activity state."""
+        on_scr = self._on_screen()
+        busy = bool(
+            self.speaking
+            or self._visemes is not None
+            or self._amp_disp > 0.02
+            or self._live_amp > 0.02
+            or self.state in ("THINKING", "PROCESSING")
+        )
+        if not on_scr:
+            want_ms = 25 if (self.speaking or self._visemes is not None or self._amp_disp > 0.02) else 250
+        elif busy:
+            want_ms = 16
+        else:
+            want_ms = 45
+        if want_ms != self._tmr_ms:
+            self._tmr_ms = want_ms
+            self._tmr.setInterval(want_ms)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._step_t = time.time()
+        self._sync_timer_interval()
+
+    def hideEvent(self, ev):
+        self._sync_timer_interval()
+        super().hideEvent(ev)
 
     def set_assistant_model(self, model: str) -> None:
         """Switch displayed character model ('evaris' | 'vision') and repaint."""
@@ -195,6 +242,9 @@ class HudCanvas(QWidget):
                         return
             self._visemes = (new, at, hop)
             self._vis_i = None
+            if self._tmr_ms > 25:
+                self._tmr_ms = 25
+                self._tmr.setInterval(25)
         except Exception:
             pass
 
@@ -351,6 +401,8 @@ class HudCanvas(QWidget):
                 self._vis_i = None
 
         # Advance synced vocal pitch timeline on the same clock as visemes.
+        tone = behavior_hub.snapshot().get("speech_tone") or "neutral"
+
         psched = self._pitch_sched
         if psched is not None:
             pframes, pt0, phop = psched
@@ -373,6 +425,33 @@ class HudCanvas(QWidget):
         self._live_pitch *= 0.90
         self._pitch_disp += (self._live_pitch - self._pitch_disp) * 0.40
         pitch = self._pitch_disp
+
+        on_scr = self._on_screen()
+        self._sync_timer_interval()
+        if not on_scr:
+            self._step_t = now
+            # Minimized & idle: skip main HUD geometry/step work and painting
+            if not (self.speaking or self._visemes is not None or amp > 0.02):
+                return
+            try:
+                win = self.window()
+                av_fw = getattr(win, "_floating_avatar", None)
+                if av_fw is not None and av_fw.isVisible():
+                    av_fw.set_speech_frame(
+                        speaking=bool(self.speaking),
+                        level=amp,
+                        v_level=v_level,
+                        v_open=v_open,
+                        v_wide=v_wide,
+                        pitch=pitch,
+                        tone=tone,
+                    )
+                hud_fw = getattr(win, "_floating_hud", None)
+                if hud_fw is not None and hud_fw.isVisible():
+                    hud_fw.set_level(amp)
+            except Exception:
+                pass
+            return
 
         # The avatar animates off the very same smoothed level the waveform
         # uses — one audio source, so the mouth can never drift out of sync.
@@ -397,6 +476,7 @@ class HudCanvas(QWidget):
             rate = 0.42 if (self.speaking or amp > 0.03) else 0.16
             self._star_scale += (tgt - self._star_scale) * rate
         elif self._avatar is not None and self.hud_style == "face":
+            self._avatar.set_speech_tone(tone if self.speaking else "neutral")
             self._avatar.step(dt, amp, speaking=self.speaking,
                               muted=self.muted, state=self.state,
                               v_open=v_open, v_wide=v_wide or 0.0,
@@ -446,16 +526,32 @@ class HudCanvas(QWidget):
         # characters forever and is indistinguishable here; idle drops to ~20 Hz
         # so a sleeping HUD stops pinning a CPU core. The visuals stay smooth
         # either way because the animation state keeps stepping at 60 Hz.
+        try:
+            win = self.window()
+            av_fw = getattr(win, "_floating_avatar", None)
+            if av_fw is not None and av_fw.isVisible():
+                av_fw.set_speech_frame(
+                    speaking=bool(self.speaking),
+                    level=amp,
+                    v_level=v_level,
+                    v_open=v_open,
+                    v_wide=v_wide,
+                    pitch=pitch,
+                    tone=tone,
+                )
+            hud_fw = getattr(win, "_floating_hud", None)
+            if hud_fw is not None and hud_fw.isVisible():
+                hud_fw.set_level(amp)
+        except Exception:
+            pass
+
         self._paint_tick = (self._paint_tick + 1) % 6
         active = (self.speaking or amp > 0.02
                   or self.state in ("THINKING", "PROCESSING"))
-        if _blinked or (self._paint_tick % 2 == 0 if active
-                        else self._paint_tick % 3 == 0):
-            # Nothing is on screen when the window is hidden or minimised, so
-            # rendering the avatar into it is pure waste — and this app is meant
-            # to sit running all day. The animation state above keeps stepping,
-            # so it picks up mid-motion instead of snapping when you come back.
-            if self._on_screen():
+        if _blinked or (self._paint_tick % 2 == 0) or (not active and self._tmr_ms >= 40):
+            # When idle on-screen, _tmr runs at ~22 Hz and repaints every tick.
+            # When active/speaking, _tmr runs at 62.5 Hz and repaints every 2nd tick (~31 Hz).
+            if on_scr:
                 self.update()
 
     def _on_screen(self) -> bool:
@@ -827,7 +923,7 @@ class HudCanvas(QWidget):
         else:
             txt, rule_col = str(self.state), qcol(C.PRI)
             txt_col = qcol(C.TEXT)
-        p.setFont(px_font(13, QFont.Weight.Bold, spacing=4.2))
+        p.setFont(self._font_state)
         tw = p.fontMetrics().horizontalAdvance(txt)
         p.setPen(QPen(txt_col))
         p.drawText(QRectF(0, sy, W, 22), Qt.AlignmentFlag.AlignCenter, txt)
@@ -847,33 +943,81 @@ class HudCanvas(QWidget):
         span = min(W * 0.58, 390.0)
         bw = span / N
         amp = self._amp_disp
-        mid = (N - 1) / 2.0
         wx0 = cx - span / 2
         gray_bar = qcol(C.WAVE_GRAY)
+        gr, gg, gb = gray_bar.red(), gray_bar.green(), gray_bar.blue()
         accent_bar = qcol(C.MUTED_C) if self.muted else rule_col
+        dr = accent_bar.red() - gr
+        dg = accent_bar.green() - gg
+        db = accent_bar.blue() - gb
+        amp_col = 0.85 + 0.15 * min(1.0, amp * 2.0)
+        w = max(2.2, min(3.4, bw - 3.6))
+        wr = w * 0.5
+        t_sh = self._tick * 0.16
+        t_id = self._tick * 0.07
         p.setPen(Qt.PenStyle.NoPen)
-        for i in range(N):
-            dist = abs(i - mid) / max(1.0, mid)
-            env = max(0.0, 1.0 - dist) ** 0.85
-            if self.muted:
-                half_h = 2.0
-                c = qcol(C.WAVE_MUTED)
-            else:
-                shimmer = 0.45 + 0.55 * abs(math.sin(self._tick * 0.16 + i * 0.82))
-                idle = 2.2 + 5.5 * (env ** 1.3) * (0.55 + 0.45 * abs(math.sin(self._tick * 0.07 + i * 0.9)))
+        if self.muted:
+            p.setBrush(qcol(C.WAVE_MUTED))
+            for i in range(N):
+                p.drawRoundedRect(QRectF(wx0 + i * bw + 0.8, wy - 2.0, w, 4.0), wr, wr)
+        else:
+            for i, (env13, env, k_base) in enumerate(self._wave_env):
+                shimmer = 0.45 + 0.55 * abs(math.sin(t_sh + i * 0.82))
+                idle = 2.2 + 5.5 * env13 * (0.55 + 0.45 * abs(math.sin(t_id + i * 0.9)))
                 half_h = max(2.0, min(18.0, idle + amp * 16.0 * env * shimmer))
-                # Blend smoothly from medium gray at edges to coral-orange in centre
-                k_col = max(0.0, min(1.0, (1.0 - dist * 1.45)))
-                k_col = k_col ** 1.3 * (0.85 + 0.15 * min(1.0, amp * 2.0))
-                c = QColor(
-                    int(gray_bar.red() + (accent_bar.red() - gray_bar.red()) * k_col),
-                    int(gray_bar.green() + (accent_bar.green() - gray_bar.green()) * k_col),
-                    int(gray_bar.blue() + (accent_bar.blue() - gray_bar.blue()) * k_col),
+                k_col = k_base * amp_col
+                p.setBrush(QColor(
+                    int(gr + dr * k_col),
+                    int(gg + dg * k_col),
+                    int(gb + db * k_col),
                     int(165 + 90 * k_col),
-                )
-            x = wx0 + i * bw + 0.8
-            w = max(2.2, min(3.4, bw - 3.6))
-            p.setBrush(c)
-            p.drawRoundedRect(QRectF(x, wy - half_h, w, half_h * 2.0), w / 2.0, w / 2.0)
+                ))
+                p.drawRoundedRect(QRectF(wx0 + i * bw + 0.8, wy - half_h, w, half_h * 2.0), wr, wr)
+
+        try:
+            snap = behavior_hub.snapshot()
+            stxt = snap.get("speech_text") or ""
+            if stxt:
+                p.setFont(self._font_bubble)
+                fm = p.fontMetrics()
+                bw = min(W - 48.0, fm.horizontalAdvance(stxt) + 28.0)
+                bx = cx - bw / 2.0
+                by = max(14.0, sy - 38.0)
+                pill = QRectF(bx, by, bw, 28.0)
+                p.setPen(QPen(qcol(C.PRI_BD), 1.0))
+                p.setBrush(QBrush(qcol(C.SURFACE_SOFT, 222)))
+                p.drawRoundedRect(pill, 14.0, 14.0)
+                p.setPen(QPen(qcol(C.TEXT)))
+                p.drawText(pill.adjusted(10.0, 0.0, -10.0, 0.0),
+                           int(Qt.AlignmentFlag.AlignCenter), stxt)
+        except Exception:
+            pass
 
         p.end()   # end deterministically so the backing store never flushes an active painter
+
+    def mouseMoveEvent(self, ev):
+        now = time.monotonic()
+        if (now - self._last_glance_t) >= 0.07:
+            self._last_glance_t = now
+            W = max(1.0, float(self.width()))
+            H = max(1.0, float(self.height()))
+            pos = ev.position()
+            dx = max(-1.0, min(1.0, (pos.x() - W * 0.5) / (W * 0.42)))
+            dy = max(-1.0, min(1.0, (pos.y() - H * 0.45) / (H * 0.42)))
+            self.glance(dx * 0.65, -dy * 0.45, hold=0.65)
+            try:
+                from core.avatar_behavior import behavior_hub
+                behavior_hub.behavior().mark_activity()
+            except Exception:
+                pass
+        super().mouseMoveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            try:
+                from core.avatar_behavior import behavior_hub
+                behavior_hub.on_avatar_click()
+                self.update()
+            except Exception:
+                pass
+        super().mousePressEvent(ev)

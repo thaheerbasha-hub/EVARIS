@@ -36,6 +36,8 @@ def config_exists() -> bool:
 # so a reader sees the old file or the new one and never half of either, and
 # setters in this process take turns.
 _lock = threading.RLock()
+_cfg_cache_stat: tuple[int, int] | None = None
+_cfg_cache_data: dict | None = None
 
 
 def _locked(fn):
@@ -47,12 +49,20 @@ def _locked(fn):
 
 
 def _write_config(data: dict) -> None:
+    global _cfg_cache_stat, _cfg_cache_data
     ensure_config_dir()
     tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
     for attempt in range(20):
         try:
             os.replace(tmp, CONFIG_FILE)
+            try:
+                st = CONFIG_FILE.stat()
+                _cfg_cache_stat = (st.st_mtime_ns, st.st_size)
+                _cfg_cache_data = dict(data)
+            except OSError:
+                _cfg_cache_stat = None
+                _cfg_cache_data = None
             return
         except PermissionError:
             # Windows: an antivirus scan or a reader can hold the file for a
@@ -98,12 +108,25 @@ def save_api_keys(gemini_api_key: str) -> None:
     _write_config(data)
 
 def load_api_keys() -> dict:
-    if not CONFIG_FILE.exists():
-        return {}
+    global _cfg_cache_stat, _cfg_cache_data
+    with _lock:
+        try:
+            st = CONFIG_FILE.stat()
+        except OSError:
+            _cfg_cache_stat = None
+            _cfg_cache_data = None
+            return {}
+        sig = (st.st_mtime_ns, st.st_size)
+        if _cfg_cache_stat == sig and _cfg_cache_data is not None:
+            return dict(_cfg_cache_data)
     for attempt in range(3):
         try:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            res = data if isinstance(data, dict) else {}
+            with _lock:
+                _cfg_cache_stat = sig
+                _cfg_cache_data = dict(res)
+            return dict(res)
         except Exception as e:
             if attempt == 2:
                 # Plain text: an emoji here raised UnicodeEncodeError on a
@@ -216,8 +239,59 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
 
 
-HUD_STYLES = ("star", "face", "core")
+# ── Floating widget configuration ─────────────────────────────────────
 
+FLOATING_AVATAR_ENABLED_DEFAULT = True
+FLOATING_AVATAR_POS_DEFAULT = {"x": -1, "y": -1}  # -1 means "use default"
+FLOATING_HUD_ENABLED_DEFAULT = True
+FLOATING_HUD_POS_DEFAULT = {"x": -1, "y": -1}
+
+
+def get_floating_avatar_enabled() -> bool:
+    """Whether the floating avatar is shown when EVARIS is minimized."""
+    return bool(load_api_keys().get("floating_avatar_enabled", FLOATING_AVATAR_ENABLED_DEFAULT))
+
+
+def save_floating_avatar_enabled(enabled: bool) -> None:
+    _save_flag("floating_avatar_enabled", bool(enabled))
+
+
+def get_floating_avatar_pos() -> dict:
+    """Return the saved position of the floating avatar, or default."""
+    saved = load_api_keys().get("floating_avatar_pos", FLOATING_AVATAR_POS_DEFAULT)
+    if isinstance(saved, dict) and "x" in saved and "y" in saved:
+        return {"x": int(saved["x"]), "y": int(saved["y"])}
+    return dict(FLOATING_AVATAR_POS_DEFAULT)
+
+
+def save_floating_avatar_pos(pos: dict) -> None:
+    """Save the position of the floating avatar."""
+    _save_flag("floating_avatar_pos", pos)
+
+
+def get_floating_hud_enabled() -> bool:
+    """Whether the floating HUD pill is shown when EVARIS is minimized."""
+    return bool(load_api_keys().get("floating_hud_enabled", FLOATING_HUD_ENABLED_DEFAULT))
+
+
+def save_floating_hud_enabled(enabled: bool) -> None:
+    _save_flag("floating_hud_enabled", bool(enabled))
+
+
+def get_floating_hud_pos() -> dict:
+    """Return the saved position of the floating HUD pill, or default."""
+    saved = load_api_keys().get("floating_hud_pos", FLOATING_HUD_POS_DEFAULT)
+    if isinstance(saved, dict) and "x" in saved and "y" in saved:
+        return {"x": int(saved["x"]), "y": int(saved["y"])}
+    return dict(FLOATING_HUD_POS_DEFAULT)
+
+
+def save_floating_hud_pos(pos: dict) -> None:
+    """Save the position of the floating HUD pill."""
+    _save_flag("floating_hud_pos", pos)
+
+
+HUD_STYLES = ("star", "face", "core")
 
 def get_hud_style() -> str:
     """Which centrepiece the HUD draws: the EVARIS star, the animated head, or the reactor core.

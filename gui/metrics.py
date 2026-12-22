@@ -91,6 +91,8 @@ class _SysMetrics:
         self._last_net = psutil.net_io_counters()
         self._last_net_t = time.time()
         self._running = True
+        self._paused = False
+        self._wake = threading.Event()
         # Probe caches — GPU (NVML) and temperature (WMI) are the expensive
         # queries; initialise their handles once and reuse them instead of
         # rebuilding a connection on every poll.
@@ -101,16 +103,27 @@ class _SysMetrics:
         self._nv_unix   = None         # cached (lib, dev) for Linux/macOS NVML
         self._wmi_conn  = None         # cached WMI connection (creating one is slow)
         self._wmi_ok    = None         # None=untested, False=unavailable here
-        t = threading.Thread(target=self._loop, daemon=True)
+        t = threading.Thread(target=self._loop, daemon=True, name="hud-metrics")
         t.start()
+
+    def set_paused(self, paused: bool) -> None:
+        was = self._paused
+        self._paused = bool(paused)
+        if was and not self._paused:
+            self._wake.set()
 
     def _loop(self):
         while self._running:
+            if self._paused:
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
             try:
                 self._update()
             except Exception:
                 pass
-            time.sleep(2.0)
+            self._wake.wait(timeout=2.0)
+            self._wake.clear()
 
     def _update(self):
         cpu = psutil.cpu_percent(interval=None)
@@ -147,13 +160,20 @@ class _SysMetrics:
             self.tmp = tmp
 
     def _get_gpu(self) -> float:
-        # pynvml — subprocess-free; initialise once and reuse the handle.
-        # Re-initialising NVML on every poll is slow, so cache it and stop
-        # retrying pynvml entirely once it proves unavailable here.
+        # Windows: direct ctypes nvml.dll first — zero extra package import or warning
+        if _OS == "Windows":
+            val = _nvml_gpu_windows()
+            if val >= 0.0:
+                return val
+
+        # pynvml fallback — subprocess-free; initialise once and reuse the handle.
         if self._pynvml_ok is not False:
             try:
                 if self._pynvml_h is None:
-                    import pynvml  # type: ignore
+                    import warnings
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", FutureWarning)
+                        import pynvml  # type: ignore
                     pynvml.nvmlInit()
                     self._pynvml    = pynvml
                     self._pynvml_h  = pynvml.nvmlDeviceGetHandleByIndex(0)
@@ -161,10 +181,6 @@ class _SysMetrics:
                 return float(self._pynvml.nvmlDeviceGetUtilizationRates(self._pynvml_h).gpu)
             except Exception:
                 self._pynvml_ok = False
-
-        # Windows: nvml.dll via ctypes (already cached in _nvml_gpu_windows)
-        if _OS == "Windows":
-            return _nvml_gpu_windows()
 
         # Linux / macOS: libnvidia-ml shared lib via ctypes — init once, reuse
         try:

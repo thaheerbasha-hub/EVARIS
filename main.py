@@ -758,8 +758,10 @@ class EvarisLive:
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
         try:
-            # Inherit unbroken speaker-tagged shared conversation history on startup
-            self._recent_history: list[str] = format_conversation_history(max_turns=24, max_chars=16_000)
+            # Load only the active AI's own independent conversation history
+            self._recent_history: list[str] = format_conversation_history(
+                max_turns=24, max_chars=16_000, persona=get_assistant_model(),
+            )
         except Exception:
             self._recent_history = []
 
@@ -793,6 +795,11 @@ class EvarisLive:
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        try:
+            from core.avatar_behavior import behavior_hub
+            behavior_hub.bind_live(self)
+        except Exception:
+            pass
 
         # Tool access for plugins that ORCHESTRATE other tools rather than doing
         # a job themselves — screen_agent is the first, and the reason this
@@ -1240,15 +1247,18 @@ class EvarisLive:
             loop.call_soon_threadsafe(ev.set)
 
     def _on_voice_change(self):
-        """Voice picker applied.
+        """Voice / AI identity switch applied.
 
-        The voice is baked into the session at connect time, so a rebuild is
-        required. It is rebuilt WITHOUT the resumption handle on purpose:
-        resuming restores the server's own session state, and the safe reading
-        is that it restores the voice with it — which would make the picker
-        appear to do nothing. Losing context here is acceptable because changing
-        voice is a deliberate, rare act; losing it on a dropped packet was not."""
+        Drops the previous resumption handle and loads the target AI's own
+        independent history so EVARIS and Vision never merge contexts."""
         self._resume_handle = None
+        self._session_log = []
+        try:
+            self._recent_history = format_conversation_history(
+                max_turns=24, max_chars=16_000, persona=get_assistant_model(),
+            )
+        except Exception:
+            self._recent_history = []
         self.request_reconnect(keep_context=False, reason="model / voice switch")
 
     def _on_audio_device_change(self):
@@ -1402,6 +1412,11 @@ class EvarisLive:
             # still needs it to recognise our own voice. It is dropped when the
             # tail expires. What the guard learned about the room always stays.
             self._out_level = 0.0
+            try:
+                from core.avatar_behavior import behavior_hub
+                behavior_hub.on_speech_end()
+            except Exception:
+                pass
         if value:
             self.ui.set_state("SPEAKING")
         elif not self.ui.muted:
@@ -1551,14 +1566,21 @@ class EvarisLive:
             _user_name = ""
 
         # Active persona identity: Vision must always identify as Vision, not EVARIS.
-        # If the character submodel changed, force a clean session (never resume
-        # the previous persona's handle on Gemini Live).
+        # If the character submodel changed, force a clean session and load ONLY
+        # that persona's own independent memory and conversation history.
         if self._last_model_mode is not None and self._last_model_mode != _model_mode:
             self._resume_handle = None
+            self._session_log = []
+            try:
+                self._recent_history = format_conversation_history(
+                    max_turns=24, max_chars=16_000, persona=_model_mode,
+                )
+            except Exception:
+                self._recent_history = []
         self._last_model_mode = _model_mode
         self._asst_name = "Vision" if _model_mode == "vision" else _base_name
 
-        memory     = load_memory()
+        memory     = load_memory(_model_mode)
         mem_str    = format_memory_for_prompt(memory)
         sys_prompt = _load_system_prompt(_model_mode)
 
@@ -1645,19 +1667,21 @@ class EvarisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
-        # When starting or switching personas mid-run, carry the exact shared
-        # unbroken conversation history tagged by speaker (`User:`, `EVARIS:`, `Vision:`).
-        _shared_hist = self._recent_history[-24:] if self._recent_history else format_conversation_history(max_turns=24)
-        if self._resume_handle is None and _shared_hist:
-            recent_block = "\n".join(_shared_hist)
+        # Load only this persona's own independent conversation history.
+        _own_hist = (
+            self._recent_history[-24:]
+            if self._recent_history
+            else format_conversation_history(max_turns=24, persona=_model_mode)
+        )
+        if self._resume_handle is None and _own_hist:
+            recent_block = "\n".join(_own_hist)
             persona_note = (
-                "\n[ACTIVE PERSONA NOW: Vision. Any prior 'EVARIS:' turns above were spoken "
-                "before the user switched to you — answer strictly as Vision, NEVER as EVARIS.]\n"
+                "\n[ACTIVE IDENTITY: Vision. Respond strictly as Vision.]\n"
                 if _model_mode == "vision" else
-                f"\n[ACTIVE PERSONA NOW: {self._asst_name}. Answer strictly as {self._asst_name}.]\n"
+                f"\n[ACTIVE IDENTITY: {self._asst_name}. Respond strictly as {self._asst_name}.]\n"
             )
             parts.append(
-                "[RECENT CONVERSATION — shared unbroken history across personas; note the speaker tags (User:, EVARIS:, Vision:)]\n"
+                "[RECENT CONVERSATION]\n"
                 + recent_block
                 + persona_note
             )
@@ -2233,6 +2257,11 @@ class EvarisLive:
                                 # alone cannot show. Pure string work — it adds
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
+                                try:
+                                    from core.avatar_behavior import behavior_hub
+                                    behavior_hub.on_speech_text(txt)
+                                except Exception:
+                                    pass
 
                         if getattr(sc, "interrupted", False) and _input_arbiter.active:
                             _input_arbiter.cancel("interrupted by user speech")
@@ -2676,7 +2705,8 @@ class EvarisLive:
             sp, body = str(speaker).strip(), str(text).strip()
         if not body:
             return
-        line = log_conversation_turn(sp, body, persona=self._asst_name) or f"{sp}: {body}"
+        _persona = self._last_model_mode or get_assistant_model()
+        line = log_conversation_turn(sp, body, persona=_persona) or f"{sp}: {body}"
         self._session_log.append(line)
         if len(self._session_log) > 120:
             self._session_log = self._session_log[-120:]
@@ -2702,7 +2732,8 @@ class EvarisLive:
             return
         self._session_log = []    # reset summary log; _recent_history stays intact
 
-        memory = load_memory()
+        _persona = self._last_model_mode or get_assistant_model()
+        memory = load_memory(_persona)
         lang_entry = memory.get("identity", {}).get("language", {})
         lang = (lang_entry.get("value", "") if isinstance(lang_entry, dict) else str(lang_entry)).strip()
         lang = lang or "English"
@@ -2719,7 +2750,7 @@ class EvarisLive:
                 gemini.text, prompt, gemini.SMART, None, 30_000,
             )
             if summary:
-                save_session_summary(summary, lang, persona=self._asst_name)
+                save_session_summary(summary, lang, persona=_persona)
         except Exception as e:
             print(f"[Memory] ⚠️ Session summary failed: {e}")
 

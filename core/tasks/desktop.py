@@ -79,6 +79,11 @@ def _notify(event: str, task: dict | None, text: str) -> None:
         _call("write_log", f"SYS: Background task started — {title}")
     elif event == "done":
         _call("write_log", f"SYS: Background task finished — {title}")
+        try:
+            from core.avatar_behavior import behavior_hub
+            behavior_hub.on_task_completed(title)
+        except Exception:
+            pass
         if deliver == "silent":
             return
         report = task.get("report") or ""

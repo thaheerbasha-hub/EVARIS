@@ -74,11 +74,15 @@ API_FILE   = CONFIG_DIR / "api_keys.json"
 
 
 def _read_full_config() -> dict:
-    """Read api_keys.json config dict. Returns {} on any error."""
+    """Read api_keys.json config dict (stat-cached via memory.config_manager)."""
     try:
-        return json.loads(API_FILE.read_text(encoding="utf-8"))
+        from memory.config_manager import load_api_keys
+        return load_api_keys()
     except Exception:
-        return {}
+        try:
+            return json.loads(API_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
 
 
 # Single source of truth for the release name — the window title, the header

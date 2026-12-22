@@ -597,6 +597,105 @@ def _live_call(contents, config, timeout_ms: int, key: str):
     return _Reply(text) if text else None
 
 
+async def _live_speak_turn(
+    prompt: str,
+    system: str,
+    voice_name: str,
+    key: str,
+    timeout_s: float,
+) -> tuple[bytes, str]:
+    from google import genai
+    from google.genai import types as gtypes
+
+    cl = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+    kwargs: dict = {
+        "response_modalities": ["AUDIO"],
+        "output_audio_transcription": {},
+    }
+    if system:
+        kwargs["system_instruction"] = system
+    if voice_name:
+        kwargs["speech_config"] = gtypes.SpeechConfig(
+            voice_config=gtypes.VoiceConfig(
+                prebuilt_voice_config=gtypes.PrebuiltVoiceConfig(
+                    voice_name=voice_name
+                )
+            )
+        )
+
+    cm = cl.aio.live.connect(model=_live_model(),
+                             config=gtypes.LiveConnectConfig(**kwargs))
+    session = await asyncio.wait_for(cm.__aenter__(), min(15.0, timeout_s))
+    audio_buf = bytearray()
+    text_chunks: list[str] = []
+    try:
+        await session.send_client_content(
+            turns={"role": "user", "parts": [{"text": prompt}]},
+            turn_complete=True,
+        )
+
+        async def drain():
+            async for resp in session.receive():
+                data = getattr(resp, "data", None)
+                if data:
+                    audio_buf.extend(data)
+                sc = getattr(resp, "server_content", None)
+                if sc and sc.output_transcription and sc.output_transcription.text:
+                    text_chunks.append(sc.output_transcription.text)
+
+        await asyncio.wait_for(drain(), timeout=timeout_s)
+        if not text_chunks:
+            try:
+                await asyncio.wait_for(drain(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        return bytes(audio_buf), "".join(text_chunks).strip()
+    finally:
+        try:
+            await cm.__aexit__(None, None, None)
+        except Exception:
+            pass
+
+
+def live_speak(
+    prompt: str,
+    *,
+    system_instruction: str = "",
+    voice_name: str = "",
+    timeout_s: float = 12.0,
+) -> tuple[bytes, str] | None:
+    """Synthesize spoken reaction audio in a throwaway Live session using the
+    exact active AI voice & persona without touching the main conversation
+    session, chat log, or history."""
+    key = api_key()
+    if not key or not prompt:
+        return None
+    if not _LIVE_SLOTS.acquire(timeout=_LIVE_SLOT_WAIT):
+        return None
+
+    box: dict = {}
+
+    def runner():
+        try:
+            box["res"] = asyncio.run(
+                _live_speak_turn(
+                    prompt, system_instruction, voice_name, key, timeout_s
+                )
+            )
+        except BaseException as e:                     # noqa: BLE001
+            box["error"] = e
+
+    try:
+        th = threading.Thread(target=runner, daemon=True, name="gemini-live-speak")
+        th.start()
+        th.join(timeout=timeout_s + 5.0)
+    finally:
+        _LIVE_SLOTS.release()
+    if "error" in box:
+        raise box["error"]
+    return box.get("res")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  The provider rung
 # ─────────────────────────────────────────────────────────────────────────────
